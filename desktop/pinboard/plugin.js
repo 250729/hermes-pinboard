@@ -1,8 +1,8 @@
 /**
- * Pinboard 置顶板 —— 桌面板
+ * Pinboard 置顶板 —— 桌面板 (v0.3.1)
  *
- * 顶部一条常驻：能看见、能改、能确认到底生效没。
- * 状态不靠猜：后端按 hook 的真实流水（hook.log）回填每条 pin 最后被注入的时间。
+ * 关键修复：新建的条目先存在本地 drafts，只有写了内容才发给后端。
+ * 服务端轮询拿到的数据永远不许冲掉本地草稿，也不会打断正在输入的文本框。
  */
 import { host, useValue } from '@hermes/plugin-sdk'
 import { useCallback, useEffect, useRef, useState } from 'react'
@@ -59,13 +59,12 @@ export default {
 
   register(ctx) {
     function Badge({ text, tone }) {
-      const accent = tone === 'on'
-      const warn = tone === 'warn'
+      const hot = tone === 'on' || tone === 'warn'
       return jsx('span', {
-        className: 'text-[0.5625rem] px-1 py-[1px] rounded whitespace-nowrap',
+        className: 'text-[0.5625rem] px-1 py-[1px] rounded whitespace-nowrap shrink-0',
         style: {
-          color: accent || warn ? 'var(--ui-accent)' : 'var(--ui-text-quaternary)',
-          border: '1px solid ' + (accent || warn ? 'var(--ui-accent)' : 'var(--ui-stroke-secondary)')
+          color: hot ? 'var(--ui-accent)' : 'var(--ui-text-quaternary)',
+          border: '1px solid ' + (hot ? 'var(--ui-accent)' : 'var(--ui-stroke-secondary)')
         },
         children: text
       })
@@ -74,8 +73,12 @@ export default {
     function Pane() {
       const sid = useValue(host.state.focusedSessionId)
       const [state, setState] = useState(EMPTY)
+      const [drafts, setDrafts] = useState([])
       const [err, setErr] = useState(null)
       const [dirty, setDirty] = useState(false)
+      const dirtyRef = useRef(false)
+      const typingRef = useRef(false)
+      const savedAtRef = useRef(0)
       const timer = useRef(null)
 
       const q = sid ? '?session_id=' + encodeURIComponent(sid) : ''
@@ -83,10 +86,22 @@ export default {
       const load = useCallback(async () => {
         try {
           const next = parse(await ctx.rest('/pins' + q))
-          if (next && Array.isArray(next.pins)) {
-            setState(next)
-            setErr(null)
-          }
+          if (!next || !Array.isArray(next.pins)) return
+          setErr(null)
+          setState(prev => {
+            // 正在输入 / 有未保存改动 / 刚保存完 3 秒内：只更新状态类字段，绝不动 pins
+            const justSaved = Date.now() - savedAtRef.current < 3000
+            if (dirtyRef.current || typingRef.current || justSaved) {
+              return {
+                ...prev,
+                session: next.session,
+                last_seen: next.last_seen,
+                active_ids: next.active_ids,
+                injected_chars: next.injected_chars
+              }
+            }
+            return next
+          })
         } catch (e) {
           setErr(String(e && e.message ? e.message : e))
         }
@@ -94,42 +109,59 @@ export default {
 
       useEffect(() => {
         load()
-        const t = setInterval(load, 8000)
+        const t = setInterval(load, 15000)
         return () => clearInterval(t)
       }, [load])
 
-      const flush = useCallback(
-        async patch => {
+      // 已保存的 pins + 本地草稿
+      const allPins = [...(state.pins || []), ...drafts]
+
+      const persist = useCallback(
+        async pinsToSave => {
           try {
-            const next = parse(await ctx.rest('/pins' + q, { method: 'POST', body: patch }))
-            if (next && Array.isArray(next.pins)) setState(next)
+            const body = { version: 3, pins: pinsToSave, settings: state.settings, session_id: sid }
+            const next = parse(await ctx.rest('/pins' + q, { method: 'POST', body }))
+            if (next && Array.isArray(next.pins)) {
+              setState(next)
+              // 服务端已收下的草稿从 drafts 移除；没写内容的留在本地继续当草稿
+              setDrafts(prev => prev.filter(d => !(d.text || '').trim() && !next.pins.some(p => p.id === d.id)))
+            }
             setErr(null)
+            savedAtRef.current = Date.now()
+            dirtyRef.current = false
             setDirty(false)
           } catch (e) {
             setErr(String(e && e.message ? e.message : e))
+            dirtyRef.current = false
+            setDirty(false)
           }
         },
-        [q]
+        [q, sid, state.settings]
       )
 
-      const schedule = useCallback(
-        next => {
-          setState(prev => ({ ...prev, ...next }))
+      const scheduleSave = useCallback(
+        nextPins => {
+          dirtyRef.current = true
           setDirty(true)
           if (timer.current) clearTimeout(timer.current)
-          timer.current = setTimeout(() => flush(next), 600)
+          timer.current = setTimeout(() => persist(nextPins), 700)
         },
-        [flush]
+        [persist]
       )
 
-      const push = pins =>
-        schedule({ version: 3, pins, settings: state.settings, session_id: sid })
+      const patchPin = (id, fields) => {
+        if (drafts.some(d => d.id === id)) {
+          setDrafts(prev => prev.map(d => (d.id === id ? { ...d, ...fields } : d)))
+          return
+        }
+        const nextPins = (state.pins || []).map(p => (p.id === id ? { ...p, ...fields } : p))
+        setState(prev => ({ ...prev, pins: nextPins }))
+        scheduleSave(nextPins)
+      }
 
-      const patchPin = (id, fields) => push(state.pins.map(p => (p.id === id ? { ...p, ...fields } : p)))
-
-      const addPin = () =>
-        push([
-          ...state.pins,
+      const addPin = () => {
+        setDrafts(prev => [
+          ...prev,
           {
             id: newId(),
             title: '新的钉住',
@@ -142,8 +174,32 @@ export default {
             updated: new Date().toISOString()
           }
         ])
+      }
 
-      const removePin = id => push(state.pins.filter(p => p.id !== id))
+      const removePin = id => {
+        if (drafts.some(d => d.id === id)) {
+          setDrafts(prev => prev.filter(d => d.id !== id))
+          return
+        }
+        const nextPins = (state.pins || []).filter(p => p.id !== id)
+        setState(prev => ({ ...prev, pins: nextPins }))
+        scheduleSave(nextPins)
+      }
+
+      // 草稿写了内容才落盘
+      const commitDrafts = () => {
+        const ready = drafts.filter(d => (d.text || '').trim())
+        if (!ready.length) return
+        const nextPins = [...(state.pins || []), ...ready]
+        setDrafts(prev => prev.filter(d => !(d.text || '').trim()))
+        setState(prev => ({ ...prev, pins: nextPins }))
+        scheduleSave(nextPins)
+      }
+
+      useEffect(() => {
+        commitDrafts()
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+      }, [drafts.map(d => (d.text || '').trim()).join('|')])
 
       const toggleScope = pin =>
         pin.scope === 'all'
@@ -161,16 +217,17 @@ export default {
       }
 
       const s = state.session || {}
-      const active = state.pins.filter(p => p.enabled && (p.text || '').trim() && belongs(p, sid))
+      const active = allPins.filter(p => p.enabled && (p.text || '').trim() && belongs(p, sid))
       const budget = (state.settings && state.settings.max_chars) || 800
+      const savedCount = (state.pins || []).length
 
       let statusText
       let statusTone
       if (active.length === 0) {
-        statusText = state.pins.length
-          ? '有 ' + state.pins.length + ' 条还没写内容，写了才算生效'
+        statusText = allPins.length
+          ? '有 ' + allPins.length + ' 条还没写内容，写了才算生效'
           : '本会话没有生效的钉住内容'
-        statusTone = state.pins.length ? 'warn' : 'off'
+        statusTone = allPins.length ? 'warn' : 'off'
       } else if (s.needs_reinject) {
         statusText = '压缩过 · 下一轮会重贴全文'
         statusTone = 'warn'
@@ -179,11 +236,7 @@ export default {
         statusTone = 'warn'
       } else {
         statusText =
-          '已生效 · ' +
-          hhmmss(s.last_full_at) +
-          ' 贴了全文(' +
-          (s.last_full_chars || 0) +
-          ' 字), 之后每轮带一句提醒'
+          '已生效 · ' + hhmmss(s.last_full_at) + ' 贴了全文(' + (s.last_full_chars || 0) + ' 字), 之后每轮带一句提醒'
         statusTone = 'on'
       }
 
@@ -197,7 +250,7 @@ export default {
             children: '置顶板'
           }),
           jsx(Badge, { text: statusText, tone: statusTone }),
-          jsx('div', { className: 'text-[0.625rem]', style: dim, children: active.length + '/' + state.pins.length + ' 条 · 全文 ' + (state.injected_chars || 0) + '/' + budget + ' 字' }),
+          jsx('div', { className: 'text-[0.625rem]', style: dim, children: active.length + '/' + allPins.length + ' 条 · 全文 ' + (state.injected_chars || 0) + '/' + budget + ' 字' }),
           jsx('div', { className: 'flex-1' }),
           dirty ? jsx('span', { className: 'text-[0.625rem]', style: dim, children: '保存中…' }) : null,
           jsx('button', {
@@ -205,7 +258,7 @@ export default {
             className: 'text-[0.6875rem] px-2 py-0.5 rounded hover:bg-(--chrome-action-hover)',
             style: mid,
             onClick: reinject,
-            title: '改完 pin 想让它立刻进上下文，点这个（下一轮重贴全文）',
+            title: '改完 pin 想立刻进上下文，点这个（下一轮重贴全文）',
             children: '立即重贴'
           }),
           jsx('button', {
@@ -218,16 +271,17 @@ export default {
         ]
       })
 
-      const rows = state.pins.map(pin => {
-        const isActive = pin.enabled && belongs(pin, sid)
-        const seen = (state.last_seen || {})[pin.id]
-        let badge = null
+      const rows = allPins.map(pin => {
+        const isDraft = drafts.some(d => d.id === pin.id)
         const hasText = !!(pin.text || '').trim()
+        const isActive = pin.enabled && hasText && belongs(pin, sid)
+        const seen = (state.last_seen || {})[pin.id]
+        let badge
         if (!hasText) badge = jsx(Badge, { text: '未填写', tone: 'warn' })
         else if (!pin.enabled) badge = jsx(Badge, { text: '已关闭', tone: 'off' })
         else if (!belongs(pin, sid)) badge = jsx(Badge, { text: '别的会话', tone: 'off' })
         else if (seen) badge = jsx(Badge, { text: '已注入 ' + hhmmss(seen.at), tone: 'on' })
-        else badge = jsx(Badge, { text: '未注入', tone: 'warn' })
+        else badge = jsx(Badge, { text: '待注入', tone: 'warn' })
 
         return jsxs(
           'div',
@@ -236,11 +290,7 @@ export default {
             style: { borderBottom: '1px solid var(--ui-stroke-secondary)' },
             children: [
               jsx('div', {
-                style: {
-                  width: '3px',
-                  flexShrink: 0,
-                  background: isActive ? 'var(--ui-accent)' : 'transparent'
-                }
+                style: { width: '3px', flexShrink: 0, background: isActive ? 'var(--ui-accent)' : 'transparent' }
               }),
               jsxs('div', {
                 className: 'flex-1 px-2.5 py-1.5',
@@ -257,10 +307,14 @@ export default {
                       jsx('input', {
                         value: pin.title,
                         onChange: e => patchPin(pin.id, { title: e.target.value }),
+                        onFocus: () => {
+                          typingRef.current = true
+                        },
+                        onBlur: () => {
+                          typingRef.current = false
+                        },
                         className: 'min-w-0 flex-1 bg-transparent outline-none text-[0.75rem] font-medium',
-                        style: {
-                          color: pin.enabled ? 'var(--ui-text-primary)' : 'var(--ui-text-quaternary)'
-                        }
+                        style: { color: pin.enabled ? 'var(--ui-text-primary)' : 'var(--ui-text-quaternary)' }
                       }),
                       badge,
                       jsx('button', {
@@ -283,14 +337,18 @@ export default {
                   }),
                   jsx('textarea', {
                     value: pin.text,
-                    placeholder: '写你要守住的内容：现在以什么为准、不要转到哪里去',
+                    placeholder: '写你要守住的内容：现在以什么为准、不要转到哪里去（写完自动保存）',
                     onChange: e => patchPin(pin.id, { text: e.target.value }),
+                    onFocus: () => {
+                      typingRef.current = true
+                    },
+                    onBlur: () => {
+                      typingRef.current = false
+                    },
                     rows: 2,
                     spellCheck: false,
                     className: 'mt-1 w-full resize-y bg-transparent outline-none text-[0.75rem] leading-snug',
-                    style: {
-                      color: pin.enabled ? 'var(--ui-text-secondary)' : 'var(--ui-text-quaternary)'
-                    }
+                    style: { color: pin.enabled ? 'var(--ui-text-secondary)' : 'var(--ui-text-quaternary)' }
                   })
                 ]
               })
@@ -306,7 +364,7 @@ export default {
         children: [
           jsx('div', { style: { color: 'var(--ui-text-secondary)' }, children: '板子是空的。' }),
           jsx('div', { children: '点右上「＋ 钉一条」，把此刻要守住的那句写进去。' }),
-          jsx('div', { children: '写进去之后：你发下一句话时它会贴进上下文，之后每轮都带一句极短提醒。' })
+          jsx('div', { children: '写完自动保存；你发下一句话时它会贴进上下文，之后每轮带一句极短提醒。' })
         ]
       })
 
@@ -319,7 +377,7 @@ export default {
           jsx('div', {
             className: 'flex-1 overflow-auto',
             style: { scrollbarWidth: 'thin' },
-            children: state.pins.length === 0 ? empty : rows
+            children: allPins.length === 0 ? empty : rows
           })
         ]
       })
