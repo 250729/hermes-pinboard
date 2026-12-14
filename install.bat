@@ -3,10 +3,12 @@ chcp 65001 >nul
 setlocal
 set "SRC=%~dp0"
 if "%PINBOARD_HOME%"=="" set "PINBOARD_HOME=%LOCALAPPDATA%\hermes\profiles\work"
+set "ROOT_HOME=%PINBOARD_HOME%\..\.."
 
 echo.
 echo   Pinboard 置顶板 - 安装
-echo   目标 agent: %PINBOARD_HOME%
+echo   目标 agent : %PINBOARD_HOME%
+echo   应用根目录 : %ROOT_HOME%
 echo.
 
 if not exist "%PINBOARD_HOME%" (
@@ -16,15 +18,19 @@ if not exist "%PINBOARD_HOME%" (
   exit /b 1
 )
 
-echo   [1/3] agent 侧插件 hook + 后端 ...
+echo   [1/4] agent 侧插件 hook + 后端 ...
 xcopy "%SRC%plugin\pinboard" "%PINBOARD_HOME%\plugins\pinboard\" /E /I /Y >nul
 if errorlevel 1 goto fail
 
-echo   [2/3] 桌面板 ...
+echo   [2/4] 桌面板 -> profile ...
 xcopy "%SRC%desktop\pinboard" "%PINBOARD_HOME%\desktop-plugins\pinboard\" /E /I /Y >nul
 if errorlevel 1 goto fail
 
-echo   [3/3] skill ...
+echo   [3/4] 桌面板 -> 应用根目录, 渲染层是从这里加载的 ...
+xcopy "%SRC%desktop\pinboard" "%ROOT_HOME%\desktop-plugins\pinboard\" /E /I /Y >nul
+if errorlevel 1 goto fail
+
+echo   [4/4] skill ...
 if exist "%SRC%skill\pinboard" xcopy "%SRC%skill\pinboard" "%PINBOARD_HOME%\skills\pinboard\" /E /I /Y >nul
 
 echo.
@@ -37,10 +43,8 @@ if errorlevel 1 (
 )
 
 echo.
-echo   装好了. 接下来:
-echo     1) 桌面应用按 Ctrl+K, 选 Reload desktop plugins
-echo     2) 对话区顶部会出现 置顶板 面板
-echo     3) 点面板右上角的 钉一条, 写下你要守住的内容
+echo   装好了. 面板会在几秒内自己出现在对话区顶部;
+echo   没出来的话, 桌面应用按 Ctrl+K 选 Reload desktop plugins.
 echo.
 pause
 exit /b 0

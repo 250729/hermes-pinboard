@@ -25,7 +25,10 @@ D:\hermes-pinboard\
 ## 安装
 
 双击 `install.bat`（默认装到 `%LOCALAPPDATA%\hermes\profiles\work`；agent 不叫 work 就先设 `PINBOARD_HOME`）。
-装完在桌面应用按 **Ctrl+K → Reload desktop plugins**，对话区顶部出现「置顶板」。
+
+**桌面板要装两份**：profile 下 `desktop-plugins\` 一份，应用根目录 `%LOCALAPPDATA%\hermes\desktop-plugins\` 一份 ——
+渲染层实际是从**根目录**加载的，只装 profile 那份不会出现面板。`install.bat` 两份都拷，不用管。
+拷完几秒面板自己出现；没出来再按 **Ctrl+K → Reload desktop plugins**。
 
 ## 用
 
