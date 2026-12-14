@@ -1,9 +1,13 @@
 """pinboard 存储层 —— hook、面板后端共用。
 
 真身只有一个文件：<hermes home>/plugin-data/pinboard/pins.json
-- hook 每轮读它
+- hook 每轮读它（按 session 过滤）
 - 面板通过 plugin_api 读写它
 两边都走这里，不会出现两份真相。
+
+pin 的作用域：
+- scope = "session"（默认）：只注入到 sessions 里登记的会话
+- scope = "all"：注入到该 agent 的所有会话
 """
 
 from __future__ import annotations
@@ -16,9 +20,14 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 DEFAULT_MAX_CHARS = 800
+MAX_LOG_LINES = 200
 _LOCK = threading.RLock()
 
-_EMPTY = {"version": 1, "pins": [], "settings": {"max_chars": DEFAULT_MAX_CHARS}}
+_EMPTY = {
+    "version": 2,
+    "pins": [],
+    "settings": {"max_chars": DEFAULT_MAX_CHARS, "default_scope": "session"},
+}
 
 
 def data_dir() -> Path:
@@ -44,6 +53,10 @@ def pins_file() -> Path:
     return data_dir() / "pins.json"
 
 
+def log_file() -> Path:
+    return data_dir() / "hook.log"
+
+
 def _now() -> str:
     return datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
 
@@ -60,12 +73,23 @@ def _normalize(state: dict) -> dict:
             text = str(p.get("text") or "").strip()
             if not text:
                 continue
+            scope = str(p.get("scope") or "all").lower()
+            if scope not in ("all", "session"):
+                scope = "all"
+            raw_sessions = p.get("sessions")
+            sessions = (
+                [str(s) for s in raw_sessions if s]
+                if isinstance(raw_sessions, list)
+                else []
+            )
             pins.append(
                 {
                     "id": str(p.get("id") or f"p{len(pins) + 1}_{i}"),
                     "title": str(p.get("title") or "").strip() or "未命名",
                     "text": text,
                     "enabled": bool(p.get("enabled", True)),
+                    "scope": scope,
+                    "sessions": sessions,
                     "created": str(p.get("created") or _now()),
                     "updated": str(p.get("updated") or _now()),
                 }
@@ -76,7 +100,14 @@ def _normalize(state: dict) -> dict:
     except Exception:
         max_chars = DEFAULT_MAX_CHARS
     max_chars = max(120, min(4000, max_chars))
-    return {"version": 1, "pins": pins, "settings": {"max_chars": max_chars}}
+    default_scope = str(settings_in.get("default_scope") or "session").lower()
+    if default_scope not in ("all", "session"):
+        default_scope = "session"
+    return {
+        "version": 2,
+        "pins": pins,
+        "settings": {"max_chars": max_chars, "default_scope": default_scope},
+    }
 
 
 def load() -> dict:
@@ -115,11 +146,37 @@ def save(state: dict) -> dict:
     return clean
 
 
-def render_context() -> str:
-    """生成注入到每轮用户消息里的那段文字。没有启用项时返回空串。"""
+def applies_to_session(pin: dict, session_id: str | None) -> bool:
+    """这条 pin 该不该出现在这个会话里。"""
+    if pin.get("scope") == "all":
+        return True
+    if not session_id:
+        return False
+    sid = str(session_id)
+    for cand in pin.get("sessions") or []:
+        cand = str(cand)
+        if not cand:
+            continue
+        # 同一会话在不同层可能带前缀（local-xxx vs agent:work:local:dm:local-xxx）
+        if cand == sid or cand in sid or sid in cand:
+            return True
+    return False
+
+
+def pins_for(session_id: str | None) -> list:
     state = load()
-    enabled = [p for p in state["pins"] if p.get("enabled")]
-    if not enabled:
+    return [
+        p for p in state["pins"] if p.get("enabled") and applies_to_session(p, session_id)
+    ]
+
+
+def render_context(session_id: str | None = None) -> str:
+    """生成注入到本轮用户消息里的那段文字。没有适用项时返回空串。"""
+    state = load()
+    active = [
+        p for p in state["pins"] if p.get("enabled") and applies_to_session(p, session_id)
+    ]
+    if not active:
         return ""
 
     budget = int(state["settings"].get("max_chars") or DEFAULT_MAX_CHARS)
@@ -128,7 +185,7 @@ def render_context() -> str:
     used = len(head) + len(tail)
 
     blocks = []
-    for pin in enabled:
+    for pin in active:
         block = f"## {pin['title']}\n{pin['text']}\n"
         room = budget - used
         if room <= 40:
@@ -141,3 +198,31 @@ def render_context() -> str:
         used += len(block)
 
     return head + "".join(blocks).rstrip() + tail
+
+
+def log_hook(session_id: str | None, chars: int) -> None:
+    """在 data 目录留一行诊断记录，方便核对会话 id 对不对得上。"""
+    try:
+        path = log_file()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with _LOCK:
+            lines = []
+            if path.exists():
+                try:
+                    lines = path.read_text(encoding="utf-8").splitlines()
+                except Exception:
+                    lines = []
+            lines.append(f"{_now()} session={session_id} chars={chars}")
+            path.write_text("\n".join(lines[-MAX_LOG_LINES:]) + "\n", encoding="utf-8")
+    except Exception:
+        pass
+
+
+def log_tail(n: int = 20) -> list:
+    try:
+        path = log_file()
+        if not path.exists():
+            return []
+        return path.read_text(encoding="utf-8").splitlines()[-n:]
+    except Exception:
+        return []

@@ -22,29 +22,39 @@ def _load_store():
 STORE = _load_store()
 
 
+def _view(state: dict, session_id: str | None) -> dict:
+    state = dict(state)
+    state["file"] = str(STORE.pins_file())
+    active = STORE.pins_for(session_id)
+    state["active_ids"] = [p["id"] for p in active]
+    state["injected_chars"] = len(STORE.render_context(session_id))
+    state["session_id"] = session_id
+    return state
+
+
 @router.get("/health")
 async def health():
     return {"ok": True, "file": str(STORE.pins_file()), "exists": STORE.pins_file().exists()}
 
 
 @router.get("/pins")
-async def get_pins():
-    state = STORE.load()
-    state["file"] = str(STORE.pins_file())
-    state["injected_chars"] = len(STORE.render_context())
-    return state
+async def get_pins(session_id: str | None = None):
+    return _view(STORE.load(), session_id)
 
 
 @router.post("/pins")
-async def put_pins(body: dict = Body(...)):
+async def put_pins(body: dict = Body(...), session_id: str | None = None):
     """整体替换。面板保存时把全量状态发上来。"""
-    state = STORE.save(body)
-    state["file"] = str(STORE.pins_file())
-    state["injected_chars"] = len(STORE.render_context())
-    return state
+    ok = STORE.save(body)
+    return _view(ok, session_id or body.get("session_id"))
 
 
 @router.get("/preview")
-async def preview():
-    """看看下一轮实际会注入什么 —— 调试用。"""
-    return {"context": STORE.render_context()}
+async def preview(session_id: str | None = None):
+    """下一轮实际会注入的原文 —— 调试用。"""
+    return {"session_id": session_id, "context": STORE.render_context(session_id)}
+
+
+@router.get("/debug")
+async def debug():
+    return {"log": STORE.log_tail(30), "file": str(STORE.log_file())}

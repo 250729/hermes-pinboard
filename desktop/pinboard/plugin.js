@@ -1,13 +1,20 @@
 /**
  * Pinboard 置顶板 —— 桌面板
  * 钉在对话区顶部：一直看得见，改这里下一轮就生效。
- * 数据由 /api/plugins/pinboard/pins 提供（真身是 plugin-data/pinboard/pins.json）。
+ * 作用域：每条 pin 可选「本会话」或「全部会话」。
  */
+import { host, useValue } from '@hermes/plugin-sdk'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { jsx, jsxs } from 'react/jsx-runtime'
 
 const ID = 'pinboard'
-const EMPTY = { version: 1, pins: [], settings: { max_chars: 800 }, injected_chars: 0 }
+const EMPTY = {
+  version: 2,
+  pins: [],
+  settings: { max_chars: 800, default_scope: 'session' },
+  active_ids: [],
+  injected_chars: 0
+}
 
 function parse(r) {
   if (!r) return null
@@ -25,20 +32,37 @@ function newId() {
   return 'p' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6)
 }
 
+function shortSid(sid) {
+  if (!sid) return '—'
+  const s = String(sid)
+  return s.length > 14 ? '…' + s.slice(-12) : s
+}
+
+// 与后端 applies_to_session 同一套规则：全等，或一个包含另一个
+function belongs(pin, sid) {
+  if (pin.scope === 'all') return true
+  if (!sid) return false
+  const s = String(sid)
+  return (pin.sessions || []).some(c => c && (c === s || c.includes(s) || s.includes(c)))
+}
+
 export default {
   id: ID,
   name: 'Pinboard 置顶板',
 
   register(ctx) {
     function Pane() {
+      const sid = useValue(host.state.focusedSessionId)
       const [state, setState] = useState(EMPTY)
       const [err, setErr] = useState(null)
       const [dirty, setDirty] = useState(false)
       const timer = useRef(null)
 
+      const q = sid ? '?session_id=' + encodeURIComponent(sid) : ''
+
       const load = useCallback(async () => {
         try {
-          const next = parse(await ctx.rest('/pins'))
+          const next = parse(await ctx.rest('/pins' + q))
           if (next && Array.isArray(next.pins)) {
             setState(next)
             setErr(null)
@@ -46,7 +70,7 @@ export default {
         } catch (e) {
           setErr(String(e && e.message ? e.message : e))
         }
-      }, [])
+      }, [q])
 
       useEffect(() => {
         load()
@@ -54,23 +78,25 @@ export default {
         return () => clearInterval(t)
       }, [load])
 
-      const flush = useCallback(async patch => {
-        try {
-          const next = parse(
-            await ctx.rest('/pins', { method: 'POST', body: patch })
-          )
-          if (next && Array.isArray(next.pins)) setState(next)
-          setErr(null)
-          setDirty(false)
-        } catch (e) {
-          setErr(String(e && e.message ? e.message : e))
-        }
-      }, [])
+      const flush = useCallback(
+        async patch => {
+          try {
+            const next = parse(
+              await ctx.rest('/pins' + q, { method: 'POST', body: patch })
+            )
+            if (next && Array.isArray(next.pins)) setState(next)
+            setErr(null)
+            setDirty(false)
+          } catch (e) {
+            setErr(String(e && e.message ? e.message : e))
+          }
+        },
+        [q]
+      )
 
-      // 改一下就存，600ms 防抖；不打断输入
       const schedule = useCallback(
         next => {
-          setState(next)
+          setState(prev => ({ ...prev, ...next }))
           setDirty(true)
           if (timer.current) clearTimeout(timer.current)
           timer.current = setTimeout(() => flush(next), 600)
@@ -78,44 +104,52 @@ export default {
         [flush]
       )
 
-      const patchPin = (id, field, value) => {
-        const next = {
-          ...state,
-          pins: state.pins.map(p => (p.id === id ? { ...p, [field]: value } : p))
-        }
-        schedule({ version: next.version, pins: next.pins, settings: next.settings })
+      const push = pins => {
+        schedule({
+          version: 2,
+          pins,
+          settings: state.settings,
+          session_id: sid
+        })
+      }
+
+      const patchPin = (id, fields) => {
+        push(state.pins.map(p => (p.id === id ? { ...p, ...fields } : p)))
       }
 
       const addPin = () => {
-        const next = {
-          ...state,
-          pins: [
-            ...state.pins,
-            {
-              id: newId(),
-              title: '新的钉住',
-              text: '（在这里写你要钉住的内容，比如：我们现在的方案是 X，不要转到 Y）',
-              enabled: true,
-              created: new Date().toISOString(),
-              updated: new Date().toISOString()
-            }
-          ]
+        push([
+          ...state.pins,
+          {
+            id: newId(),
+            title: '新的钉住',
+            text: '（写你要守住的内容：现在以什么为准、不要转到哪里去）',
+            enabled: true,
+            scope: 'session',
+            sessions: sid ? [sid] : [],
+            created: new Date().toISOString(),
+            updated: new Date().toISOString()
+          }
+        ])
+      }
+
+      const removePin = id => push(state.pins.filter(p => p.id !== id))
+
+      const toggleScope = pin => {
+        if (pin.scope === 'all') {
+          patchPin(pin.id, { scope: 'session', sessions: sid ? [sid] : [] })
+        } else {
+          patchPin(pin.id, { scope: 'all', sessions: [] })
         }
-        schedule({ version: next.version, pins: next.pins, settings: next.settings })
       }
 
-      const removePin = id => {
-        const next = { ...state, pins: state.pins.filter(p => p.id !== id) }
-        schedule({ version: next.version, pins: next.pins, settings: next.settings })
-      }
-
-      const enabledCount = state.pins.filter(p => p.enabled).length
+      const enabled = state.pins.filter(p => p.enabled)
+      const active = enabled.filter(p => belongs(p, sid))
       const used = state.injected_chars || 0
       const budget = (state.settings && state.settings.max_chars) || 800
-      const over = used > budget
 
       const header = jsxs('div', {
-        className: 'flex items-center gap-2 px-3 py-1.5 shrink-0',
+        className: 'flex items-center gap-2 px-3 py-1.5 shrink-0 flex-wrap',
         style: { borderBottom: '1px solid var(--ui-stroke-secondary)' },
         children: [
           jsx('div', {
@@ -126,9 +160,9 @@ export default {
           jsx('div', {
             className: 'text-[0.6875rem]',
             style: { color: 'var(--ui-text-quaternary)' },
-            children: `${enabledCount}/${state.pins.length} 条启用 · 每轮注入 ${used} / ${budget} 字`
+            children: `本会话生效 ${active.length} 条 · 每轮注入 ${used} / ${budget} 字 · 会话 ${shortSid(sid)}`
           }),
-          over
+          used > budget
             ? jsx('div', {
                 className: 'text-[0.6875rem]',
                 style: { color: 'var(--ui-accent)' },
@@ -145,8 +179,7 @@ export default {
           jsx('div', { className: 'flex-1' }),
           jsx('button', {
             type: 'button',
-            className:
-              'text-[0.6875rem] px-2 py-0.5 rounded hover:bg-(--chrome-action-hover)',
+            className: 'text-[0.6875rem] px-2 py-0.5 rounded hover:bg-(--chrome-action-hover)',
             style: { color: 'var(--ui-text-secondary)' },
             onClick: addPin,
             children: '＋ 钉一条'
@@ -167,12 +200,12 @@ export default {
                   jsx('input', {
                     type: 'checkbox',
                     checked: !!pin.enabled,
-                    onChange: e => patchPin(pin.id, 'enabled', e.target.checked),
+                    onChange: e => patchPin(pin.id, { enabled: e.target.checked }),
                     style: { accentColor: 'var(--ui-accent)' }
                   }),
                   jsx('input', {
                     value: pin.title,
-                    onChange: e => patchPin(pin.id, 'title', e.target.value),
+                    onChange: e => patchPin(pin.id, { title: e.target.value }),
                     className: 'flex-1 bg-transparent outline-none text-[0.75rem] font-medium',
                     style: {
                       color: pin.enabled ? 'var(--ui-text-primary)' : 'var(--ui-text-quaternary)'
@@ -181,7 +214,23 @@ export default {
                   jsx('button', {
                     type: 'button',
                     className:
-                      'text-[0.6875rem] px-1.5 rounded hover:bg-(--chrome-action-hover)',
+                      'text-[0.625rem] px-1.5 py-0.5 rounded hover:bg-(--chrome-action-hover)',
+                    style: {
+                      color: belongs(pin, sid)
+                        ? 'var(--ui-text-tertiary)'
+                        : 'var(--ui-text-quaternary)',
+                      border: '1px solid var(--ui-stroke-secondary)'
+                    },
+                    onClick: () => toggleScope(pin),
+                    title:
+                      pin.scope === 'all'
+                        ? '当前：所有会话都注入。点一下改成只在本会话'
+                        : '当前：只在本会话注入。点一下改成所有会话',
+                    children: pin.scope === 'all' ? '全部会话' : '本会话'
+                  }),
+                  jsx('button', {
+                    type: 'button',
+                    className: 'text-[0.6875rem] px-1.5 rounded hover:bg-(--chrome-action-hover)',
                     style: { color: 'var(--ui-text-quaternary)' },
                     onClick: () => removePin(pin.id),
                     title: '删掉这条',
@@ -191,7 +240,7 @@ export default {
               }),
               jsx('textarea', {
                 value: pin.text,
-                onChange: e => patchPin(pin.id, 'text', e.target.value),
+                onChange: e => patchPin(pin.id, { text: e.target.value }),
                 rows: 2,
                 spellCheck: false,
                 className:
@@ -212,7 +261,7 @@ export default {
               className: 'px-3 py-3 text-[0.75rem]',
               style: { color: 'var(--ui-text-quaternary)' },
               children:
-                '板子是空的。点右上「＋ 钉一条」，把你要守住的那段内容放进来 —— 之后每一轮都会带上它。'
+                '板子是空的。点「＋ 钉一条」，把你要守住的那段内容放进来 —— 之后每一轮都会带上它。新钉的默认只在本会话生效。'
             })
           : rows
 

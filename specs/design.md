@@ -75,8 +75,28 @@ hook（Python）和 dashboard 后端（FastAPI，跑在同一个 gateway 进程�
 - 端到端：写好 pins.json 后跑一次性会话 `hermes -z "你收到的置顶板里那条 pin 的标题是什么"`，
   模型答出「当前方向（示例，可改可删）」—— 它没有读文件，只能是 hook 注入的。
 
+## 作用域（v0.2）
+
+`pre_llm_call` 拿得到 `session_id`，所以作用域在 hook 里过滤，不靠提示词自觉：
+
+- `scope: "session"`（新钉默认）+ `sessions: [id]` → 只在该会话注入
+- `scope: "all"` → 所有会话
+
+匹配用「全等或互为子串」，因为同一个会话在不同层看到的 id 形式不同
+（hook 里是 `local-<64hex>`，gateway 日志里是 `agent:work:local:dm:local-<64hex>`，
+面板拿到的是运行时 id）。子串规则让这三种写法都认。
+
+诊断靠 `plugin-data/pinboard/hook.log`：每次注入记一行真实 `session_id`。
+面板上显示的 id 与它比对，就是排查「本会话 pin 不生效」的第一步。
+
+### 验证记录（v0.2）
+
+- 单测：`scope=all` 在任意会话可见；`scope=session` 只在登记会话可见（含带前缀写法）；无 `session_id` 时只留 `all`。
+- 端到端：板上放一条 `all` + 一条 `session(local-DEADBEEF)`，跑一次性会话问「列出所有 pin 标题」，
+  模型只答「全局测试」；`hook.log` 记到该会话真实 id 为 `local-c9e4…`（与 DEADBEEF 不同）→ 过滤生效。
+
 ## 后续
 
-- 按会话钉（现在注入是 profile 级的，会影响同一 agent 的所有会话）：在 pin 上加 `sessions: []`，hook 用 `session_id` 过滤。
 - `/pin` slash command（`ctx.register_command`），省得开面板。
+- 面板显示「这条最近哪一轮用过」，看得出哪些 pin 其实没用。
 - 面板里加「这条什么时候用过」，看得出哪些 pin 其实没用。

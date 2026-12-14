@@ -21,18 +21,27 @@ version: 0.1.0
 
 ```json
 {
-  "version": 1,
+  "version": 2,
   "pins": [
     { "id": "p1", "title": "当前方案", "text": "…", "enabled": true,
+      "scope": "session", "sessions": ["local-<会话id>"],
       "created": "…", "updated": "…" }
   ],
-  "settings": { "max_chars": 800 }
+  "settings": { "max_chars": 800, "default_scope": "session" }
 }
 ```
 
+`scope` 决定这条注入到哪：
+
+- `"session"`（默认）：只注入到 `sessions` 里登记的会话。**新建 pin 时要填当前会话 id**，
+  否则它不会在任何地方生效。当前会话 id 从 `<data>/hook.log` 最后一行读（`session=` 后面那串）。
+- `"all"`：所有会话都注入。只有在用户明确说「以后每次都按这个来」时才用。
+
 ## 什么时候动它
 
-- 用户说「把这段钉住 / 就按这个来 / 记住这个方向」→ 用 `write_file` 往 `pins` 里加一条，然后在回复里说明「已钉住：<标题>，之后每轮都带上」。
+- 用户说「把这段钉住 / 就按这个来 / 记住这个方向」→ 用 `write_file` 往 `pins` 里加一条
+  （`scope: "session"` + `sessions: [当前会话 id]`，id 从 `hook.log` 最后一行取），
+  然后在回复里说明「已钉住：<标题>，本会话之后每轮都带上」。
 - 用户说「别再钉这条了 / 关掉」→ 把那条 `enabled` 改 false（保留内容），或删掉。
 - 用户抱怨你又跑偏了 → 先读 `pins.json`，看是不是没钉住 / 钉的内容太含糊；主动建议他把「现在以什么为准」钉一条。
 
@@ -54,5 +63,6 @@ version: 0.1.0
 ## 排错
 
 - 面板空 / 接口报错：看 `<agent home>/plugin-data/pinboard/pins.json` 是否存在、是否是合法 JSON。
-- 改了不生效：注入在**下一轮**才生效（本轮已经在跑的不会再读）。`/api/plugins/pinboard/preview` 能看到下一轮会注入的原文。
+- 改了不生效：注入在**下一轮**才生效（本轮已经在跑的不会再读）。`/api/plugins/pinboard/preview?session_id=…` 能看到下一轮会注入的原文。
+- 「本会话」的 pin 没注入：几乎都是 `sessions` 里的 id 跟 `hook.log` 记录的 `session=` 不一样。以 `hook.log` 为准去改。
 - 插件没加载：`hermes plugins list` 看 `pinboard` 是否 enabled；面板不出现则到桌面应用按 `Ctrl+K → Reload desktop plugins`。
