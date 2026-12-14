@@ -95,6 +95,33 @@ hook（Python）和 dashboard 后端（FastAPI，跑在同一个 gateway 进程�
 - 端到端：板上放一条 `all` + 一条 `session(local-DEADBEEF)`，跑一次性会话问「列出所有 pin 标题」，
   模型只答「全局测试」；`hook.log` 记到该会话真实 id 为 `local-c9e4…`（与 DEADBEEF 不同）→ 过滤生效。
 
+## v0.3：省 token + 诚实的生效状态
+
+### 为什么不再每轮贴全文
+
+每轮把全文贴进**新消息**里 = 每轮都是新 token，缓存永远命不中，全价。改成「第一次进会话贴全文」后，
+它变成上下文前缀的一部分，后续轮次命中缓存（约 1/10 价）。每轮只留一句 20 token 的提醒，
+保证注意力不散，成本可以忽略。
+
+### 为什么"永不压缩"要靠重贴
+
+读了本机代码 `agent/context_compressor_window.py`：`protect_first_n`（默认 3）在**第一次压缩之后衰减为 0**，
+注释写的是 "so early user turns don't fossilize"。所以「开头几轮永远受保护」不成立，只有 system prompt 恒定豁免。
+因此策略是 `post_compaction` → 标记 `needs_reinject` → 下一轮 `pre_llm_call` 重贴全文。
+压缩发生在轮次开始前，重贴也在同一轮，模型不会缺这一轮。
+
+触发条件（同文件 `should_compress_info`）：`prompt_tokens >= threshold_tokens`，即上下文窗口 × `compression.threshold`（本机 0.5）。
+
+### 状态怎么做到不撒谎
+
+三类落盘：
+- `pins.json` — 内容（面板可改）
+- `sessions.json` — 每会话：`injected_once`、`needs_reinject`、`compression_count`、`last_full_at`
+- `hook.log` — JSONL 流水：`{at, kind: full:first_turn|full:reinject|reminder|compact_marked|manual_reinject, session, chars, pins}`
+
+面板徽标和标题栏全部由后两者推导：`last_seen[pin_id]` 就是"这条最后被真的注入的时刻"。
+看不到 `hook.log` 就没有"已注入"徽标 —— 不用猜、也不用信模型自述。
+
 ## 后续
 
 - `/pin` slash command（`ctx.register_command`），省得开面板。

@@ -60,6 +60,14 @@ version: 0.1.0
 所有启用项加起来控制在 **800 字以内**（`settings.max_chars`）。超了末尾会被截断，等于白钉。
 注入是每轮都发的，字数直接等于每轮的额外 token 成本。
 
+## 注入策略（v0.3）
+
+会话第一次贴全文，之后每轮只贴一句短提醒，压缩后重贴全文。所以：
+
+- 用户说「我钉了怎么没反应」→ 让他发下一句话；或者点面板「立即重贴」。
+- 想确认到底进没进去 → 看 `<data>/hook.log` 最后一条：`full:first_turn` / `reminder` / `full:reinject`，
+  带 `pins` 列表和 `chars`。**不要凭感觉回答"应该生效了"。**
+
 ## 排错
 
 - 面板空 / 接口报错：看 `<agent home>/plugin-data/pinboard/pins.json` 是否存在、是否是合法 JSON。

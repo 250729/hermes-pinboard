@@ -1,8 +1,12 @@
-"""pinboard 的 agent 侧：每轮把适用于本会话的 pin 注入到用户消息里。
+"""pinboard 的 agent 侧：决定这一轮贴什么。
 
-关键点：不是记忆、不是系统提示快照，而是每轮重新读 pins.json 并按 session_id 过滤。
-所以 /compress 摘要掉历史、长会话上下文压力，都影响不到它；
-「仅本会话」的 pin 也不会跑到别的会话里去。
+省 token 的策略：
+  会话第一次  → 贴全文（一次全价，之后它就是上下文前缀的一部分，走缓存）
+  之后每轮    → 只贴一句极短提醒
+  压缩发生后  → 标记待重贴，紧接着那一轮补回全文（compression 发生在轮次开始前，
+                补回也在同一轮，所以模型不会缺这一轮）
+
+不依赖记忆机制、不依赖系统提示，每轮都重新读盘。
 """
 
 from __future__ import annotations
@@ -14,7 +18,6 @@ _LOG = "[pinboard]"
 
 
 def _load_store():
-    """按文件路径加载 store.py，避免依赖插件包被导入成什么名字。"""
     here = Path(__file__).resolve().parent
     spec = importlib.util.spec_from_file_location("pinboard_store", here / "store.py")
     mod = importlib.util.module_from_spec(spec)
@@ -27,20 +30,63 @@ STORE = _load_store()
 
 
 def register(ctx):
-    def on_pre_llm_call(session_id=None, user_message=None, **kwargs):
-        del user_message, kwargs
+    def on_pre_llm_call(session_id=None, is_first_turn=False, **kwargs):
         try:
-            context = STORE.render_context(session_id)
+            pins = STORE.pins_for(session_id)
+            if not pins:
+                return None
+            ids = [p["id"] for p in pins]
+            st = STORE.session_state(session_id)
+            need_full = (
+                bool(is_first_turn)
+                or bool(st.get("needs_reinject"))
+                or not st.get("injected_once")
+            )
+            if need_full:
+                text = STORE.render_full(session_id)
+                if not text:
+                    return None
+                reason = (
+                    "first_turn"
+                    if is_first_turn
+                    else ("reinject" if st.get("needs_reinject") else "first_seen")
+                )
+                STORE.update_session(
+                    session_id,
+                    needs_reinject=False,
+                    injected_once=True,
+                    last_full_at=STORE.now_iso(),
+                    last_full_chars=len(text),
+                    last_pin_ids=ids,
+                    last_mode="full",
+                    last_reason=reason,
+                )
+                STORE.log_event("full:" + reason, session_id, len(text), ids)
+                print(f"{_LOG} full inject {len(text)} chars ({reason}) into {session_id}")
+                return {"context": text}
+
+            text = STORE.reminder_text(session_id)
+            if not text:
+                return None
+            STORE.update_session(
+                session_id,
+                last_reminder_at=STORE.now_iso(),
+                last_mode="reminder",
+                last_pin_ids=ids,
+            )
+            STORE.log_event("reminder", session_id, len(text), ids)
+            return {"context": text}
         except Exception as exc:  # 注入失败绝不能把这一轮搞挂
-            print(f"{_LOG} render_context failed: {exc}")
+            print(f"{_LOG} pre_llm_call failed: {exc}")
             return None
-        if not context:
-            return None
+
+    def on_post_compaction(session_id=None, kind=None, reason=None, **kwargs):
         try:
-            STORE.log_hook(session_id, len(context))
-        except Exception:
-            pass
-        print(f"{_LOG} injecting {len(context)} chars into session {session_id}")
-        return {"context": context}
+            STORE.mark_reinject(session_id, "compaction:" + str(kind or reason or "unknown"))
+            STORE.log_event("compact_marked", session_id, 0, [])
+            print(f"{_LOG} compaction detected on {session_id}, will re-inject next turn")
+        except Exception as exc:
+            print(f"{_LOG} post_compaction failed: {exc}")
 
     ctx.register_hook("pre_llm_call", on_pre_llm_call)
+    ctx.register_hook("post_compaction", on_post_compaction)

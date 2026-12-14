@@ -1,13 +1,14 @@
 """pinboard 存储层 —— hook、面板后端共用。
 
-真身只有一个文件：<hermes home>/plugin-data/pinboard/pins.json
-- hook 每轮读它（按 session 过滤）
-- 面板通过 plugin_api 读写它
-两边都走这里，不会出现两份真相。
+真身：<hermes home>/plugin-data/pinboard/
+  pins.json      钉住的内容（面板可编辑）
+  sessions.json  每个会话的注入状态（贴过没有、压缩过没有、上次贴了哪几条）
+  hook.log       每次注入的流水（JSONL），面板据此回答"到底生效没有"
 
-pin 的作用域：
-- scope = "session"（默认）：只注入到 sessions 里登记的会话
-- scope = "all"：注入到该 agent 的所有会话
+注入策略（省 token 版）：
+  第一次进这个会话  → 贴全文（全价一次，之后进缓存）
+  之后每一轮        → 只贴一句极短提醒（几十 token）
+  压缩发生了        → 标记待重贴，紧接着那一轮把全文补回来
 """
 
 from __future__ import annotations
@@ -20,30 +21,33 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 DEFAULT_MAX_CHARS = 800
-MAX_LOG_LINES = 200
+DEFAULT_REMINDER = "[置顶板]上一轮的钉住内容仍然有效，按它来。"
+MAX_LOG_LINES = 400
+MAX_SESSIONS = 200
 _LOCK = threading.RLock()
 
 _EMPTY = {
-    "version": 2,
+    "version": 3,
     "pins": [],
-    "settings": {"max_chars": DEFAULT_MAX_CHARS, "default_scope": "session"},
+    "settings": {
+        "max_chars": DEFAULT_MAX_CHARS,
+        "default_scope": "session",
+        "reminder": DEFAULT_REMINDER,
+        "reminder_enabled": True,
+    },
 }
 
 
 def data_dir() -> Path:
-    """解析插件数据目录，保证 hook 与后端拿到同一个路径。"""
     override = os.environ.get("PINBOARD_DATA_DIR")
     if override:
         return Path(override)
-
-    # 官方入口：<hermes home>/plugin-data/<name>/
     try:
         from plugins.plugin_storage import plugin_data_dir  # type: ignore
 
         return Path(plugin_data_dir("pinboard"))
     except Exception:
         pass
-
     home = os.environ.get("HERMES_HOME")
     base = Path(home) if home else (Path.home() / ".hermes")
     return base / "plugin-data" / "pinboard"
@@ -53,19 +57,56 @@ def pins_file() -> Path:
     return data_dir() / "pins.json"
 
 
+def sessions_file() -> Path:
+    return data_dir() / "sessions.json"
+
+
 def log_file() -> Path:
     return data_dir() / "hook.log"
 
 
-def _now() -> str:
+def now_iso() -> str:
     return datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
+
+
+def _read_json(path: Path, default):
+    with _LOCK:
+        if not path.exists():
+            return default
+        try:
+            return json.loads(path.read_text(encoding="utf-8"))
+        except Exception:
+            try:
+                path.replace(path.with_suffix(f".bad-{int(datetime.now().timestamp())}.json"))
+            except Exception:
+                pass
+            return default
+
+
+def _write_json(path: Path, data) -> None:
+    with _LOCK:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=".pb-", suffix=".tmp")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump(data, fh, ensure_ascii=False, indent=2)
+            os.replace(tmp, path)
+        finally:
+            if os.path.exists(tmp):
+                try:
+                    os.unlink(tmp)
+                except Exception:
+                    pass
+
+
+# ---------------------------------------------------------------- pins
 
 
 def _normalize(state: dict) -> dict:
     if not isinstance(state, dict):
         state = {}
-    pins_in = state.get("pins")
     pins = []
+    pins_in = state.get("pins")
     if isinstance(pins_in, list):
         for i, p in enumerate(pins_in):
             if not isinstance(p, dict):
@@ -76,78 +117,52 @@ def _normalize(state: dict) -> dict:
             scope = str(p.get("scope") or "all").lower()
             if scope not in ("all", "session"):
                 scope = "all"
-            raw_sessions = p.get("sessions")
-            sessions = (
-                [str(s) for s in raw_sessions if s]
-                if isinstance(raw_sessions, list)
-                else []
-            )
+            raw = p.get("sessions")
+            sessions = [str(s) for s in raw if s] if isinstance(raw, list) else []
             pins.append(
                 {
                     "id": str(p.get("id") or f"p{len(pins) + 1}_{i}"),
                     "title": str(p.get("title") or "").strip() or "未命名",
                     "text": text,
                     "enabled": bool(p.get("enabled", True)),
+                    "persist": bool(p.get("persist", True)),
                     "scope": scope,
                     "sessions": sessions,
-                    "created": str(p.get("created") or _now()),
-                    "updated": str(p.get("updated") or _now()),
+                    "created": str(p.get("created") or now_iso()),
+                    "updated": str(p.get("updated") or now_iso()),
                 }
             )
-    settings_in = state.get("settings") if isinstance(state.get("settings"), dict) else {}
+    s_in = state.get("settings") if isinstance(state.get("settings"), dict) else {}
     try:
-        max_chars = int(settings_in.get("max_chars") or DEFAULT_MAX_CHARS)
+        max_chars = int(s_in.get("max_chars") or DEFAULT_MAX_CHARS)
     except Exception:
         max_chars = DEFAULT_MAX_CHARS
-    max_chars = max(120, min(4000, max_chars))
-    default_scope = str(settings_in.get("default_scope") or "session").lower()
+    default_scope = str(s_in.get("default_scope") or "session").lower()
     if default_scope not in ("all", "session"):
         default_scope = "session"
     return {
-        "version": 2,
+        "version": 3,
         "pins": pins,
-        "settings": {"max_chars": max_chars, "default_scope": default_scope},
+        "settings": {
+            "max_chars": max(120, min(4000, max_chars)),
+            "default_scope": default_scope,
+            "reminder": str(s_in.get("reminder") or DEFAULT_REMINDER)[:200],
+            "reminder_enabled": bool(s_in.get("reminder_enabled", True)),
+        },
     }
 
 
 def load() -> dict:
-    path = pins_file()
-    with _LOCK:
-        if not path.exists():
-            return json.loads(json.dumps(_EMPTY))
-        try:
-            raw = json.loads(path.read_text(encoding="utf-8"))
-        except Exception:
-            # 文件坏了不炸会话，先备份再给空板
-            try:
-                path.replace(path.with_suffix(f".bad-{int(datetime.now().timestamp())}.json"))
-            except Exception:
-                pass
-            return json.loads(json.dumps(_EMPTY))
-    return _normalize(raw)
+    return _normalize(_read_json(pins_file(), json.loads(json.dumps(_EMPTY))))
 
 
 def save(state: dict) -> dict:
-    path = pins_file()
     clean = _normalize(state)
-    with _LOCK:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=".pins-", suffix=".tmp")
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                json.dump(clean, fh, ensure_ascii=False, indent=2)
-            os.replace(tmp, path)
-        finally:
-            if os.path.exists(tmp):
-                try:
-                    os.unlink(tmp)
-                except Exception:
-                    pass
+    _write_json(pins_file(), clean)
     return clean
 
 
 def applies_to_session(pin: dict, session_id: str | None) -> bool:
-    """这条 pin 该不该出现在这个会话里。"""
     if pin.get("scope") == "all":
         return True
     if not session_id:
@@ -155,10 +170,7 @@ def applies_to_session(pin: dict, session_id: str | None) -> bool:
     sid = str(session_id)
     for cand in pin.get("sessions") or []:
         cand = str(cand)
-        if not cand:
-            continue
-        # 同一会话在不同层可能带前缀（local-xxx vs agent:work:local:dm:local-xxx）
-        if cand == sid or cand in sid or sid in cand:
+        if cand and (cand == sid or cand in sid or sid in cand):
             return True
     return False
 
@@ -170,20 +182,21 @@ def pins_for(session_id: str | None) -> list:
     ]
 
 
-def render_context(session_id: str | None = None) -> str:
-    """生成注入到本轮用户消息里的那段文字。没有适用项时返回空串。"""
+# ---------------------------------------------------------------- 渲染
+
+
+def render_full(session_id: str | None = None) -> str:
+    """全文块：会话开头或压缩后重贴时用。"""
     state = load()
     active = [
         p for p in state["pins"] if p.get("enabled") and applies_to_session(p, session_id)
     ]
     if not active:
         return ""
-
     budget = int(state["settings"].get("max_chars") or DEFAULT_MAX_CHARS)
     head = "[置顶板 · 用户钉住的内容，本轮以此为准；跑偏要立刻拉回]\n"
     tail = "\n[/置顶板]"
     used = len(head) + len(tail)
-
     blocks = []
     for pin in active:
         block = f"## {pin['title']}\n{pin['text']}\n"
@@ -196,15 +209,79 @@ def render_context(session_id: str | None = None) -> str:
             block = block[: room - 14].rstrip() + "\n…（已截断）\n"
         blocks.append(block)
         used += len(block)
-
     return head + "".join(blocks).rstrip() + tail
 
 
-def log_hook(session_id: str | None, chars: int) -> None:
-    """在 data 目录留一行诊断记录，方便核对会话 id 对不对得上。"""
+def reminder_text(session_id: str | None = None) -> str:
+    """每轮极短提醒：内容不重发，只保证注意力不散。"""
+    state = load()
+    settings = state["settings"]
+    if not settings.get("reminder_enabled", True):
+        return ""
+    active = [
+        p for p in state["pins"] if p.get("enabled") and applies_to_session(p, session_id)
+    ]
+    if not active:
+        return ""
+    return str(settings.get("reminder") or DEFAULT_REMINDER)
+
+
+# ---------------------------------------------------------------- 会话状态
+
+
+def _load_sessions() -> dict:
+    data = _read_json(sessions_file(), {})
+    return data if isinstance(data, dict) else {}
+
+
+def session_state(session_id: str | None) -> dict:
+    if not session_id:
+        return {}
+    return dict(_load_sessions().get(str(session_id)) or {})
+
+
+def update_session(session_id: str | None, **fields) -> dict:
+    if not session_id:
+        return {}
+    sid = str(session_id)
+    with _LOCK:
+        data = _load_sessions()
+        cur = dict(data.get(sid) or {})
+        cur.update(fields)
+        data[sid] = cur
+        if len(data) > MAX_SESSIONS:
+            for key in sorted(data)[: len(data) - MAX_SESSIONS]:
+                data.pop(key, None)
+        _write_json(sessions_file(), data)
+    return cur
+
+
+def mark_reinject(session_id: str | None, reason: str = "manual") -> dict:
+    st = _load_sessions().get(str(session_id or "")) or {}
+    count = int(st.get("compression_count") or 0)
+    return update_session(
+        session_id,
+        needs_reinject=True,
+        reinject_reason=reason,
+        compression_count=count + 1 if reason.startswith("compaction") else count,
+        marked_at=now_iso(),
+    )
+
+
+# ---------------------------------------------------------------- 日志
+
+
+def log_event(kind: str, session_id: str | None, chars: int, pin_ids: list) -> None:
     try:
         path = log_file()
         path.parent.mkdir(parents=True, exist_ok=True)
+        rec = {
+            "at": now_iso(),
+            "kind": kind,
+            "session": str(session_id or ""),
+            "chars": chars,
+            "pins": list(pin_ids),
+        }
         with _LOCK:
             lines = []
             if path.exists():
@@ -212,17 +289,36 @@ def log_hook(session_id: str | None, chars: int) -> None:
                     lines = path.read_text(encoding="utf-8").splitlines()
                 except Exception:
                     lines = []
-            lines.append(f"{_now()} session={session_id} chars={chars}")
+            lines.append(json.dumps(rec, ensure_ascii=False))
             path.write_text("\n".join(lines[-MAX_LOG_LINES:]) + "\n", encoding="utf-8")
     except Exception:
         pass
 
 
-def log_tail(n: int = 20) -> list:
+def log_records(session_id: str | None = None, limit: int = 50) -> list:
     try:
         path = log_file()
         if not path.exists():
             return []
-        return path.read_text(encoding="utf-8").splitlines()[-n:]
+        out = []
+        for line in path.read_text(encoding="utf-8").splitlines()[-MAX_LOG_LINES:]:
+            try:
+                rec = json.loads(line)
+            except Exception:
+                continue
+            if session_id and str(rec.get("session") or "") != str(session_id):
+                continue
+            out.append(rec)
+        return out[-limit:]
     except Exception:
         return []
+
+
+def last_full_for(session_id: str | None) -> dict:
+    recs = [r for r in log_records(session_id, 200) if r.get("kind") == "full"]
+    return recs[-1] if recs else {}
+
+
+def log_tail(n: int = 20) -> list:
+    recs = log_records(None, n)
+    return ["%s %s %s %s 字" % (r.get("at"), r.get("kind"), r.get("session"), r.get("chars")) for r in recs]

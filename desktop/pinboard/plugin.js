@@ -1,7 +1,8 @@
 /**
  * Pinboard 置顶板 —— 桌面板
- * 钉在对话区顶部：一直看得见，改这里下一轮就生效。
- * 作用域：每条 pin 可选「本会话」或「全部会话」。
+ *
+ * 顶部一条常驻：能看见、能改、能确认到底生效没。
+ * 状态不靠猜：后端按 hook 的真实流水（hook.log）回填每条 pin 最后被注入的时间。
  */
 import { host, useValue } from '@hermes/plugin-sdk'
 import { useCallback, useEffect, useRef, useState } from 'react'
@@ -9,11 +10,13 @@ import { jsx, jsxs } from 'react/jsx-runtime'
 
 const ID = 'pinboard'
 const EMPTY = {
-  version: 2,
+  version: 3,
   pins: [],
-  settings: { max_chars: 800, default_scope: 'session' },
+  settings: { max_chars: 800, default_scope: 'session', reminder_enabled: true },
   active_ids: [],
-  injected_chars: 0
+  session: {},
+  last_seen: {},
+  recent: []
 }
 
 function parse(r) {
@@ -32,13 +35,14 @@ function newId() {
   return 'p' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6)
 }
 
-function shortSid(sid) {
-  if (!sid) return '—'
-  const s = String(sid)
-  return s.length > 14 ? '…' + s.slice(-12) : s
+function hhmmss(iso) {
+  if (!iso) return ''
+  const d = new Date(iso)
+  if (isNaN(d.getTime())) return String(iso).slice(-8)
+  const p = n => String(n).padStart(2, '0')
+  return p(d.getHours()) + ':' + p(d.getMinutes()) + ':' + p(d.getSeconds())
 }
 
-// 与后端 applies_to_session 同一套规则：全等，或一个包含另一个
 function belongs(pin, sid) {
   if (pin.scope === 'all') return true
   if (!sid) return false
@@ -46,11 +50,27 @@ function belongs(pin, sid) {
   return (pin.sessions || []).some(c => c && (c === s || c.includes(s) || s.includes(c)))
 }
 
+const dim = { color: 'var(--ui-text-quaternary)' }
+const mid = { color: 'var(--ui-text-secondary)' }
+
 export default {
   id: ID,
   name: 'Pinboard 置顶板',
 
   register(ctx) {
+    function Badge({ text, tone }) {
+      const accent = tone === 'on'
+      const warn = tone === 'warn'
+      return jsx('span', {
+        className: 'text-[0.5625rem] px-1 py-[1px] rounded whitespace-nowrap',
+        style: {
+          color: accent || warn ? 'var(--ui-accent)' : 'var(--ui-text-quaternary)',
+          border: '1px solid ' + (accent || warn ? 'var(--ui-accent)' : 'var(--ui-stroke-secondary)')
+        },
+        children: text
+      })
+    }
+
     function Pane() {
       const sid = useValue(host.state.focusedSessionId)
       const [state, setState] = useState(EMPTY)
@@ -74,16 +94,14 @@ export default {
 
       useEffect(() => {
         load()
-        const t = setInterval(load, 15000)
+        const t = setInterval(load, 8000)
         return () => clearInterval(t)
       }, [load])
 
       const flush = useCallback(
         async patch => {
           try {
-            const next = parse(
-              await ctx.rest('/pins' + q, { method: 'POST', body: patch })
-            )
+            const next = parse(await ctx.rest('/pins' + q, { method: 'POST', body: patch }))
             if (next && Array.isArray(next.pins)) setState(next)
             setErr(null)
             setDirty(false)
@@ -104,20 +122,12 @@ export default {
         [flush]
       )
 
-      const push = pins => {
-        schedule({
-          version: 2,
-          pins,
-          settings: state.settings,
-          session_id: sid
-        })
-      }
+      const push = pins =>
+        schedule({ version: 3, pins, settings: state.settings, session_id: sid })
 
-      const patchPin = (id, fields) => {
-        push(state.pins.map(p => (p.id === id ? { ...p, ...fields } : p)))
-      }
+      const patchPin = (id, fields) => push(state.pins.map(p => (p.id === id ? { ...p, ...fields } : p)))
 
-      const addPin = () => {
+      const addPin = () =>
         push([
           ...state.pins,
           {
@@ -125,161 +135,186 @@ export default {
             title: '新的钉住',
             text: '（写你要守住的内容：现在以什么为准、不要转到哪里去）',
             enabled: true,
+            persist: true,
             scope: 'session',
             sessions: sid ? [sid] : [],
             created: new Date().toISOString(),
             updated: new Date().toISOString()
           }
         ])
-      }
 
       const removePin = id => push(state.pins.filter(p => p.id !== id))
 
-      const toggleScope = pin => {
-        if (pin.scope === 'all') {
-          patchPin(pin.id, { scope: 'session', sessions: sid ? [sid] : [] })
-        } else {
-          patchPin(pin.id, { scope: 'all', sessions: [] })
+      const toggleScope = pin =>
+        pin.scope === 'all'
+          ? patchPin(pin.id, { scope: 'session', sessions: sid ? [sid] : [] })
+          : patchPin(pin.id, { scope: 'all', sessions: [] })
+
+      const reinject = async () => {
+        try {
+          const next = parse(await ctx.rest('/reinject' + q, { method: 'POST' }))
+          if (next && Array.isArray(next.pins)) setState(next)
+          host.notify({ kind: 'info', message: '下一轮会重贴全文' })
+        } catch (e) {
+          setErr(String(e && e.message ? e.message : e))
         }
       }
 
-      const enabled = state.pins.filter(p => p.enabled)
-      const active = enabled.filter(p => belongs(p, sid))
-      const used = state.injected_chars || 0
+      const s = state.session || {}
+      const active = state.pins.filter(p => p.enabled && belongs(p, sid))
       const budget = (state.settings && state.settings.max_chars) || 800
+
+      let statusText
+      let statusTone
+      if (active.length === 0) {
+        statusText = '本会话没有生效的钉住内容'
+        statusTone = 'off'
+      } else if (s.needs_reinject) {
+        statusText = '压缩过 · 下一轮会重贴全文'
+        statusTone = 'warn'
+      } else if (!s.injected_once) {
+        statusText = '还没注入过 · 你发下一句话时贴入'
+        statusTone = 'warn'
+      } else {
+        statusText =
+          '已生效 · ' +
+          hhmmss(s.last_full_at) +
+          ' 贴了全文(' +
+          (s.last_full_chars || 0) +
+          ' 字), 之后每轮带一句提醒'
+        statusTone = 'on'
+      }
 
       const header = jsxs('div', {
         className: 'flex items-center gap-2 px-3 py-1.5 shrink-0 flex-wrap',
         style: { borderBottom: '1px solid var(--ui-stroke-secondary)' },
         children: [
           jsx('div', {
-            className: 'text-[0.75rem] font-medium',
-            style: { color: 'var(--ui-text-secondary)' },
+            className: 'text-[0.8125rem] font-semibold',
+            style: { color: 'var(--ui-text-primary)' },
             children: '置顶板'
           }),
-          jsx('div', {
-            className: 'text-[0.6875rem]',
-            style: { color: 'var(--ui-text-quaternary)' },
-            children: `本会话生效 ${active.length} 条 · 每轮注入 ${used} / ${budget} 字 · 会话 ${shortSid(sid)}`
-          }),
-          used > budget
-            ? jsx('div', {
-                className: 'text-[0.6875rem]',
-                style: { color: 'var(--ui-accent)' },
-                children: '超预算，末尾会被截断'
-              })
-            : null,
-          dirty
-            ? jsx('div', {
-                className: 'text-[0.6875rem]',
-                style: { color: 'var(--ui-text-quaternary)' },
-                children: '保存中…'
-              })
-            : null,
+          jsx(Badge, { text: statusText, tone: statusTone }),
+          jsx('div', { className: 'text-[0.625rem]', style: dim, children: active.length + '/' + state.pins.length + ' 条 · 全文 ' + (state.injected_chars || 0) + '/' + budget + ' 字' }),
           jsx('div', { className: 'flex-1' }),
+          dirty ? jsx('span', { className: 'text-[0.625rem]', style: dim, children: '保存中…' }) : null,
           jsx('button', {
             type: 'button',
             className: 'text-[0.6875rem] px-2 py-0.5 rounded hover:bg-(--chrome-action-hover)',
-            style: { color: 'var(--ui-text-secondary)' },
+            style: mid,
+            onClick: reinject,
+            title: '改完 pin 想让它立刻进上下文，点这个（下一轮重贴全文）',
+            children: '立即重贴'
+          }),
+          jsx('button', {
+            type: 'button',
+            className: 'text-[0.6875rem] px-2 py-0.5 rounded hover:bg-(--chrome-action-hover)',
+            style: { color: 'var(--ui-accent)' },
             onClick: addPin,
             children: '＋ 钉一条'
           })
         ]
       })
 
-      const rows = state.pins.map(pin =>
-        jsxs(
+      const rows = state.pins.map(pin => {
+        const isActive = pin.enabled && belongs(pin, sid)
+        const seen = (state.last_seen || {})[pin.id]
+        let badge = null
+        if (!pin.enabled) badge = jsx(Badge, { text: '已关闭', tone: 'off' })
+        else if (!belongs(pin, sid)) badge = jsx(Badge, { text: '别的会话', tone: 'off' })
+        else if (seen) badge = jsx(Badge, { text: '已注入 ' + hhmmss(seen.at), tone: 'on' })
+        else badge = jsx(Badge, { text: '未注入', tone: 'warn' })
+
+        return jsxs(
           'div',
           {
-            className: 'px-3 py-1.5',
+            className: 'flex',
             style: { borderBottom: '1px solid var(--ui-stroke-secondary)' },
             children: [
+              jsx('div', {
+                style: {
+                  width: '3px',
+                  flexShrink: 0,
+                  background: isActive ? 'var(--ui-accent)' : 'transparent'
+                }
+              }),
               jsxs('div', {
-                className: 'flex items-center gap-2',
+                className: 'flex-1 px-2.5 py-1.5',
                 children: [
-                  jsx('input', {
-                    type: 'checkbox',
-                    checked: !!pin.enabled,
-                    onChange: e => patchPin(pin.id, { enabled: e.target.checked }),
-                    style: { accentColor: 'var(--ui-accent)' }
+                  jsxs('div', {
+                    className: 'flex items-center gap-2',
+                    children: [
+                      jsx('input', {
+                        type: 'checkbox',
+                        checked: !!pin.enabled,
+                        onChange: e => patchPin(pin.id, { enabled: e.target.checked }),
+                        style: { accentColor: 'var(--ui-accent)' }
+                      }),
+                      jsx('input', {
+                        value: pin.title,
+                        onChange: e => patchPin(pin.id, { title: e.target.value }),
+                        className: 'min-w-0 flex-1 bg-transparent outline-none text-[0.75rem] font-medium',
+                        style: {
+                          color: pin.enabled ? 'var(--ui-text-primary)' : 'var(--ui-text-quaternary)'
+                        }
+                      }),
+                      badge,
+                      jsx('button', {
+                        type: 'button',
+                        className: 'text-[0.5625rem] px-1.5 py-0.5 rounded hover:bg-(--chrome-action-hover) whitespace-nowrap',
+                        style: { color: 'var(--ui-text-tertiary)', border: '1px solid var(--ui-stroke-secondary)' },
+                        onClick: () => toggleScope(pin),
+                        title: pin.scope === 'all' ? '所有会话都注入。点一下改成只在本会话' : '只在本会话注入。点一下改成所有会话',
+                        children: pin.scope === 'all' ? '全部会话' : '本会话'
+                      }),
+                      jsx('button', {
+                        type: 'button',
+                        className: 'text-[0.6875rem] px-1 rounded hover:bg-(--chrome-action-hover)',
+                        style: dim,
+                        onClick: () => removePin(pin.id),
+                        title: '删掉这条',
+                        children: '✕'
+                      })
+                    ]
                   }),
-                  jsx('input', {
-                    value: pin.title,
-                    onChange: e => patchPin(pin.id, { title: e.target.value }),
-                    className: 'flex-1 bg-transparent outline-none text-[0.75rem] font-medium',
+                  jsx('textarea', {
+                    value: pin.text,
+                    onChange: e => patchPin(pin.id, { text: e.target.value }),
+                    rows: 2,
+                    spellCheck: false,
+                    className: 'mt-1 w-full resize-y bg-transparent outline-none text-[0.75rem] leading-snug',
                     style: {
-                      color: pin.enabled ? 'var(--ui-text-primary)' : 'var(--ui-text-quaternary)'
+                      color: pin.enabled ? 'var(--ui-text-secondary)' : 'var(--ui-text-quaternary)'
                     }
-                  }),
-                  jsx('button', {
-                    type: 'button',
-                    className:
-                      'text-[0.625rem] px-1.5 py-0.5 rounded hover:bg-(--chrome-action-hover)',
-                    style: {
-                      color: belongs(pin, sid)
-                        ? 'var(--ui-text-tertiary)'
-                        : 'var(--ui-text-quaternary)',
-                      border: '1px solid var(--ui-stroke-secondary)'
-                    },
-                    onClick: () => toggleScope(pin),
-                    title:
-                      pin.scope === 'all'
-                        ? '当前：所有会话都注入。点一下改成只在本会话'
-                        : '当前：只在本会话注入。点一下改成所有会话',
-                    children: pin.scope === 'all' ? '全部会话' : '本会话'
-                  }),
-                  jsx('button', {
-                    type: 'button',
-                    className: 'text-[0.6875rem] px-1.5 rounded hover:bg-(--chrome-action-hover)',
-                    style: { color: 'var(--ui-text-quaternary)' },
-                    onClick: () => removePin(pin.id),
-                    title: '删掉这条',
-                    children: '✕'
                   })
                 ]
-              }),
-              jsx('textarea', {
-                value: pin.text,
-                onChange: e => patchPin(pin.id, { text: e.target.value }),
-                rows: 2,
-                spellCheck: false,
-                className:
-                  'mt-1 w-full resize-y bg-transparent outline-none text-[0.75rem] leading-snug',
-                style: {
-                  color: pin.enabled ? 'var(--ui-text-secondary)' : 'var(--ui-text-quaternary)'
-                }
               })
             ]
           },
           pin.id
         )
-      )
+      })
 
-      const body =
-        state.pins.length === 0
-          ? jsx('div', {
-              className: 'px-3 py-3 text-[0.75rem]',
-              style: { color: 'var(--ui-text-quaternary)' },
-              children:
-                '板子是空的。点「＋ 钉一条」，把你要守住的那段内容放进来 —— 之后每一轮都会带上它。新钉的默认只在本会话生效。'
-            })
-          : rows
+      const empty = jsxs('div', {
+        className: 'px-3 py-3 text-[0.75rem] flex flex-col gap-1',
+        style: dim,
+        children: [
+          jsx('div', { style: { color: 'var(--ui-text-secondary)' }, children: '板子是空的。' }),
+          jsx('div', { children: '点右上「＋ 钉一条」，把此刻要守住的那句写进去。' }),
+          jsx('div', { children: '写进去之后：你发下一句话时它会贴进上下文，之后每轮都带一句极短提醒。' })
+        ]
+      })
 
       return jsxs('div', {
         className: 'flex h-full flex-col overflow-hidden',
+        style: { borderLeft: '3px solid var(--ui-accent)' },
         children: [
           header,
-          err
-            ? jsx('div', {
-                className: 'px-3 py-1 text-[0.6875rem]',
-                style: { color: 'var(--ui-accent)' },
-                children: '接口出错：' + err
-              })
-            : null,
+          err ? jsx('div', { className: 'px-3 py-1 text-[0.6875rem]', style: { color: 'var(--ui-accent)' }, children: '接口出错：' + err }) : null,
           jsx('div', {
             className: 'flex-1 overflow-auto',
             style: { scrollbarWidth: 'thin' },
-            children: body
+            children: state.pins.length === 0 ? empty : rows
           })
         ]
       })
@@ -289,11 +324,7 @@ export default {
       id: 'pane',
       area: 'panes',
       title: '置顶板',
-      data: {
-        placement: 'top',
-        dock: { pane: 'workspace', pos: 'top' },
-        height: '200px'
-      },
+      data: { placement: 'top', dock: { pane: 'workspace', pos: 'top' }, height: '210px' },
       render: () => jsx(Pane, {})
     })
   }
