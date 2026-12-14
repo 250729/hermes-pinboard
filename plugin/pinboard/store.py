@@ -112,8 +112,6 @@ def _normalize(state: dict) -> dict:
             if not isinstance(p, dict):
                 continue
             text = str(p.get("text") or "").strip()
-            if not text:
-                continue
             scope = str(p.get("scope") or "all").lower()
             if scope not in ("all", "session"):
                 scope = "all"
@@ -162,6 +160,11 @@ def save(state: dict) -> dict:
     return clean
 
 
+def usable(pin: dict) -> bool:
+    """有实际内容才算能注入；空条目只是面板里的草稿。"""
+    return bool((pin.get("text") or "").strip())
+
+
 def applies_to_session(pin: dict, session_id: str | None) -> bool:
     if pin.get("scope") == "all":
         return True
@@ -178,7 +181,7 @@ def applies_to_session(pin: dict, session_id: str | None) -> bool:
 def pins_for(session_id: str | None) -> list:
     state = load()
     return [
-        p for p in state["pins"] if p.get("enabled") and applies_to_session(p, session_id)
+        p for p in state["pins"] if p.get("enabled") and usable(p) and applies_to_session(p, session_id)
     ]
 
 
@@ -189,7 +192,7 @@ def render_full(session_id: str | None = None) -> str:
     """全文块：会话开头或压缩后重贴时用。"""
     state = load()
     active = [
-        p for p in state["pins"] if p.get("enabled") and applies_to_session(p, session_id)
+        p for p in state["pins"] if p.get("enabled") and usable(p) and applies_to_session(p, session_id)
     ]
     if not active:
         return ""
@@ -219,7 +222,7 @@ def reminder_text(session_id: str | None = None) -> str:
     if not settings.get("reminder_enabled", True):
         return ""
     active = [
-        p for p in state["pins"] if p.get("enabled") and applies_to_session(p, session_id)
+        p for p in state["pins"] if p.get("enabled") and usable(p) and applies_to_session(p, session_id)
     ]
     if not active:
         return ""

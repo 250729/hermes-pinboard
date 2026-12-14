@@ -1,16 +1,27 @@
 @echo off
 chcp 65001 >nul
 setlocal
-set "HOME_DIR=%LOCALAPPDATA%\hermes\profiles\work"
-if not "%PINBOARD_HOME%"=="" set "HOME_DIR=%PINBOARD_HOME%"
+set "DATA=%LOCALAPPDATA%\hermes\profiles\work\plugin-data\pinboard"
+if not "%PINBOARD_HOME%"=="" set "DATA=%PINBOARD_HOME%\plugin-data\pinboard"
 echo.
-echo   起一个一次性会话, 看模型能不能报出你钉的那条标题...
+echo   置顶板注入流水 (最后 8 条)
+echo   来源: %DATA%\hook.log
+echo   ------------------------------------------------------------
+if exist "%DATA%\hook.log" (
+  powershell -NoProfile -Command "Get-Content -LiteralPath '%DATA%\hook.log' -Tail 8"
+) else (
+  echo   [没有 hook.log] 插件还没注入过任何东西.
+)
+echo   ------------------------------------------------------------
 echo.
-hermes -z "只回答一句: 把你收到的置顶板里所有 pin 的标题列出来, 用逗号隔开; 没有就回答 无"
+echo   怎么读:
+echo     full:first_turn   本会话第一次贴全文
+echo     full:reinject     压缩后 / 点了立即重贴
+echo     reminder          平时每轮那句短提醒
+echo     compact_marked    检测到压缩, 下一轮会重贴
 echo.
-echo   答出来了 = 注入生效 (模型没读过那个文件)
-echo   答"没有看到置顶板" 的话, 依次检查:
-echo     - hermes plugins list  里 pinboard 是否 enabled
-echo     - %HOME_DIR%\plugin-data\pinboard\pins.json 是否存在, enabled 是否 true
+echo   注意: 不要拿"模型能不能说出标题"当证据 ——
+echo   agent 装着 pinboard skill, 知道文件在哪, 会自己读文件回答.
+echo   只有 hook.log 里的记录才是真的注入. 看 chars 和 pins 两个字段.
 echo.
 pause

@@ -133,7 +133,7 @@ export default {
           {
             id: newId(),
             title: '新的钉住',
-            text: '（写你要守住的内容：现在以什么为准、不要转到哪里去）',
+            text: '',
             enabled: true,
             persist: true,
             scope: 'session',
@@ -161,14 +161,16 @@ export default {
       }
 
       const s = state.session || {}
-      const active = state.pins.filter(p => p.enabled && belongs(p, sid))
+      const active = state.pins.filter(p => p.enabled && (p.text || '').trim() && belongs(p, sid))
       const budget = (state.settings && state.settings.max_chars) || 800
 
       let statusText
       let statusTone
       if (active.length === 0) {
-        statusText = '本会话没有生效的钉住内容'
-        statusTone = 'off'
+        statusText = state.pins.length
+          ? '有 ' + state.pins.length + ' 条还没写内容，写了才算生效'
+          : '本会话没有生效的钉住内容'
+        statusTone = state.pins.length ? 'warn' : 'off'
       } else if (s.needs_reinject) {
         statusText = '压缩过 · 下一轮会重贴全文'
         statusTone = 'warn'
@@ -220,7 +222,9 @@ export default {
         const isActive = pin.enabled && belongs(pin, sid)
         const seen = (state.last_seen || {})[pin.id]
         let badge = null
-        if (!pin.enabled) badge = jsx(Badge, { text: '已关闭', tone: 'off' })
+        const hasText = !!(pin.text || '').trim()
+        if (!hasText) badge = jsx(Badge, { text: '未填写', tone: 'warn' })
+        else if (!pin.enabled) badge = jsx(Badge, { text: '已关闭', tone: 'off' })
         else if (!belongs(pin, sid)) badge = jsx(Badge, { text: '别的会话', tone: 'off' })
         else if (seen) badge = jsx(Badge, { text: '已注入 ' + hhmmss(seen.at), tone: 'on' })
         else badge = jsx(Badge, { text: '未注入', tone: 'warn' })
@@ -279,6 +283,7 @@ export default {
                   }),
                   jsx('textarea', {
                     value: pin.text,
+                    placeholder: '写你要守住的内容：现在以什么为准、不要转到哪里去',
                     onChange: e => patchPin(pin.id, { text: e.target.value }),
                     rows: 2,
                     spellCheck: false,
