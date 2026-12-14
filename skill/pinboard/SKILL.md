@@ -14,7 +14,8 @@ version: 0.1.0
 ```
 <agent home>/plugin-data/pinboard/pins.json
 ```
-本机就是 `C:\Users\20667\AppData\Local\hermes\profiles\work\plugin-data\pinboard\pins.json`。
+Linux/macOS 上是 `~/.hermes/profiles/<name>/plugin-data/pinboard/pins.json`，Windows 上是
+`%LOCALAPPDATA%\hermes\profiles\<name>\plugin-data\pinboard\pins.json`。
 面板（桌面应用顶部那块）通过 `/api/plugins/pinboard/pins` 读写同一个文件。**不要另存副本。**
 
 结构：

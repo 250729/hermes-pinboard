@@ -1,91 +1,96 @@
-# Pinboard 置顶板
+# pinboard
 
-把一段内容**钉在对话区顶部**，并且**每一轮都注入到模型面前**——治两件事：
+**Pin what matters, keep the agent on track — and pay for it once, not every turn.**
 
-1. 聊着聊着跑偏（没有哪条内容被标成「这次以这个为准」）
-2. 长会话把你贴的那段顶不见（压缩会把中间历史摘要掉）
+A desktop pane + a per-turn injection hook for [Hermes Agent](https://hermes-agent.nousresearch.com/docs).
+Pin a sentence at the top of a chat, and every later turn is answered with it in scope.
+Unlike memory files, it is **not** frozen at session start and **not** capped at 2200 chars —
+it is re-read from disk before every turn.
 
-它不碰 Hermes 的记忆机制：不是 `MEMORY.md`，不是系统提示快照。**每轮重新读文件**，所以压缩、超长上下文都冲不掉它。
+![pane](docs/pinboard-pane.png)
 
-## 注入策略（省 token）
+## The problem it solves
 
-| 时机 | 贴什么 | 成本 |
+Two things go wrong in long chats:
+
+1. **Drift.** You agree on an approach, ten turns later the agent is back to the old one.
+   Memory is a frozen snapshot written at session start, holds ~2200 chars of mixed facts,
+   and has no notion of "this one wins".
+2. **Eviction.** You paste a paragraph that matters; context compression summarises it away.
+
+`pinboard` gives you an explicit, per-chat anchor plus a pane that shows, from real logs,
+**whether it actually reached the model**.
+
+## How it saves tokens
+
+| When | What gets sent | Cost |
 |---|---|---|
-| 会话第一次 | 全文 | 一次全价，之后进上下文前缀、走缓存 |
-| 之后每一轮 | 一句极短提醒（可在 `settings.reminder` 改） | 约 20 token |
-| 压缩发生后 | 全文重贴一次（`post_compaction` 触发） | 一次全价 |
+| First turn of a session | the full pinned block | full price, once — then it is part of the cached prefix |
+| Every later turn | one 20-token reminder | negligible |
+| After context compression | the full block again (auto re-injection) | full price, once |
 
-压缩时 Hermes 默认只保护开头 3 条，而且**第一次压缩之后这个保护会衰减为 0**（代码注释：
-"so early user turns don't fossilize"），所以不能指望开头那段一直免疫——靠的就是压缩后自动重贴。
+Hermes' `protect_first_n` (default 3) **decays to 0 after the first compression**, so nothing at the
+top of the transcript is permanently safe — the re-injection is what keeps it alive.
 
-## 怎么知道真的生效了
+## Install
 
-- 面板每条 pin 有徽标：`已注入 14:32:07` / `未注入` / `别的会话` / `已关闭`。
-  依据不是猜测，是 `<data>/hook.log` 里的真实注入流水。
-- 面板标题栏的状态：`已生效 · 14:32:07 贴了全文(120 字), 之后每轮带一句提醒`，
-  或 `还没注入过 · 你发下一句话时贴入`，或 `压缩过 · 下一轮会重贴全文`。
-- 改完 pin 想立刻生效：点「立即重贴」，下一轮重贴全文。
+Requires a working Hermes Agent desktop app.
 
-## 结构
-
+```bash
+git clone https://github.com/<you>/pinboard.git
+cd pinboard
+./install.sh            # macOS / Linux   (PINBOARD_HOME=... to target another agent)
 ```
-D:\hermes-pinboard\
-├── plugin\pinboard\          # agent 侧：每轮注入的 hook + 面板后端
-│   ├── __init__.py           # register() → pre_llm_call
-│   ├── store.py              # 存储层（hook 与后端共用，单一真相）
-│   ├── plugin.yaml
-│   └── dashboard\            # /api/plugins/pinboard/*
-├── desktop\pinboard\plugin.js  # 桌面板：钉在对话区顶部那块
-├── skill\pinboard\SKILL.md     # 让 agent 自己知道该钉什么、怎么钉
-├── install.bat / uninstall.bat
-└── verify_hook.bat           # 一条命令验证「下一轮真的带上了」
+```bat
+install.bat             :: Windows (double-click, or set PINBOARD_HOME first)
 ```
 
-## 安装
+The desktop half is copied to **both** `<agent-home>/desktop-plugins/` and the app-level
+`desktop-plugins/` — the renderer only loads from the latter. The pane appears within seconds;
+if not, press `Ctrl+K` → **Reload desktop plugins**.
 
-双击 `install.bat`（默认装到 `%LOCALAPPDATA%\hermes\profiles\work`；agent 不叫 work 就先设 `PINBOARD_HOME`）。
+Uninstall: `./uninstall.sh` / `uninstall.bat` (your pins stay in `plugin-data/pinboard/`).
 
-**桌面板要装两份**：profile 下 `desktop-plugins\` 一份，应用根目录 `%LOCALAPPDATA%\hermes\desktop-plugins\` 一份 ——
-渲染层实际是从**根目录**加载的，只装 profile 那份不会出现面板。`install.bat` 两份都拷，不用管。
-拷完几秒面板自己出现；没出来再按 **Ctrl+K → Reload desktop plugins**。
+## Use
 
-## 用
+- Click **＋ 钉一条**, write the constraint, click **保存**. Nothing saves automatically.
+- Default scope is **this chat**; click the scope button to make a pin apply to every chat.
+- Badges tell the truth: `已注入 14:52:05` / `待注入` / `未绑本会话` / `未填写`,
+  derived from `hook.log`, not from the model's claims.
+- Changed a pin mid-chat? The content fingerprint changes and the next turn re-sends the full block.
 
-- 面板里「＋ 钉一条」写内容，勾选框决定这条是否生效，改完自动存。
-- **每条 pin 有一个作用域按钮**：
-  - `本会话`（默认）：只注入到钉它的那个会话，别的聊天看不见。
-  - `全部会话`：注入到这个 agent 的所有会话（适合放长期约束）。
-  点一下就能切换。标题栏会显示「本会话生效 N 条」和当前会话 id 的尾号。
-- 也可以直接跟 agent 说「把这段钉住」，它按 `skill/pinboard/SKILL.md` 写进板子。
-- 右下角 `每轮注入 N / 800 字` 是真实成本，超了末尾被截断。
-
-## 数据在哪
+## How it works
 
 ```
-<agent home>\plugin-data\pinboard\pins.json
+pins.json  <── store.py ──┬── __init__.py            pre_llm_call  → injects
+                          │                            post_compaction → marks for re-inject
+                          └── dashboard/plugin_api.py  the pane's REST backend
 ```
-本机：`C:\Users\20667\AppData\Local\hermes\profiles\work\plugin-data\pinboard\pins.json`
 
-## 验证
+- Content lives in `<agent home>/plugin-data/pinboard/pins.json` (survives plugin updates).
+- `hook.log` is a JSONL record of every injection — the pane's "已注入" badge reads it.
+- Empty pins are drafts: kept locally, never written, never injected.
+- If you delete every pin, the next turn sends an explicit "previous pinned content is void" notice,
+  so the model stops quoting what it saw earlier in the transcript.
 
-```
-verify_hook.bat
-```
-它会起一个一次性会话，问「置顶板里那条 pin 的标题是什么」。模型答得出来 = 注入生效（它没读过这个文件）。
+### Scope matching
 
-接口自检：`GET /api/plugins/pinboard/pins`、`/preview`（后者显示下一轮会注入的原文）。
+`scope: "session"` pins bind to both the runtime session id and the durable stored id, and match
+by equality or containment — so `local-<hash>` and `agent:work:local:dm:local-<hash>` are the same chat.
 
-## 诊断
+## Limits, stated plainly
 
-```
-<agent home>\plugin-data\pinboard\hook.log
-```
-每注入一次记一行：`时间 session=<hook 看到的会话 id> chars=<注入字数>`。
-面板上的会话 id 和这里对不上、导致「本会话」的 pin 不生效时，看这个文件就知道 hook 那边到底拿到的什么 id
-（匹配规则是「全等或互为子串」，`local-xxx` 与 `agent:work:local:dm:local-xxx` 都算同一个会话）。
+- Pins are injected into the **user message**, not the system prompt: system-prompt placement would be
+  global and immune to compression, but it can't be per-chat.
+- A deleted pin disappears from *future* turns; the already-exchanged transcript still contains it.
+  Start a new session (or `/compress`) to truly drop it.
+- Budget is 800 chars by default (`settings.max_chars`); everything beyond is truncated.
 
-## 已知限制
+## 中文速览
 
-- 注入是每轮的额外 token，`max_chars` 默认 800，别贪。
-- 本轮已经在跑的不会重新读；改完从**下一轮**开始生效。
-- 会话级 pin 绑定的是会话 id，**新建会话不会继承**——想跨会话就切成「全部会话」。
+把一段话钉在对话顶部，之后每一轮都带上它，专治长对话跑偏和被压缩顶掉。
+第一次进会话贴全文（一次全价，之后走缓存），之后每轮只带一句 20 token 的提醒，
+压缩后自动重贴。面板上的「已注入 时:分:秒」来自 `hook.log` 的真实流水，不是猜的。
+只手动保存；删除/勾选/切换作用域立刻生效。默认只在本聊天生效。
+
+MIT licensed.
