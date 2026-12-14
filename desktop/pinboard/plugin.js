@@ -257,8 +257,10 @@ export default {
       } else if (s.needs_reinject) {
         statusText = '压缩过 · 下一轮会重贴全文'
         statusTone = 'warn'
-      } else if (!s.injected_once) {
-        statusText = '还没注入过 · 你发下一句话时贴入'
+      } else if (!s.injected_once || s.pending_full) {
+        statusText = s.content_changed
+          ? '内容刚改过 · 你发下一句话时重贴全文'
+          : '还没注入过 · 你发下一句话时贴入'
         statusTone = 'warn'
       } else {
         statusText =
@@ -322,6 +324,7 @@ export default {
         if (!hasText) badge = jsx(Badge, { text: '未填写', tone: 'warn' })
         else if (!pin.enabled) badge = jsx(Badge, { text: '已关闭', tone: 'off' })
         else if (!belongs(pin, sid)) badge = jsx(Badge, { text: pin.scope === 'all' ? '别的会话' : '未绑本会话', tone: 'warn' })
+        else if (s.pending_full) badge = jsx(Badge, { text: '待注入', tone: 'warn' })
         else if (seen) badge = jsx(Badge, { text: '已注入 ' + hhmmss(seen.at), tone: 'on' })
         else badge = jsx(Badge, { text: '待注入', tone: 'warn' })
 

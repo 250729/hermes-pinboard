@@ -13,6 +13,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import tempfile
@@ -186,6 +187,19 @@ def pins_for(session_id: str | None) -> list:
 
 
 # ---------------------------------------------------------------- 渲染
+
+
+def fingerprint(session_id: str | None) -> str:
+    """当前该会话生效的内容指纹。内容一变就必须重贴全文，不能只发提醒。"""
+    pins = [
+        p
+        for p in load()["pins"]
+        if p.get("enabled") and usable(p) and applies_to_session(p, session_id)
+    ]
+    if not pins:
+        return ""
+    raw = "|".join(f'{p["id"]}:{p["title"]}:{p["text"]}' for p in pins)
+    return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:16]
 
 
 def render_full(session_id: str | None = None) -> str:

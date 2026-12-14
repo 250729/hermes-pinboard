@@ -32,6 +32,13 @@ def _view(session_id: str | None) -> dict:
     pins = STORE.pins_for(session_id)
     active_ids = [p["id"] for p in pins]
     st = STORE.session_state(session_id)
+    fp = STORE.fingerprint(session_id)
+    content_changed = fp != str(st.get("last_fingerprint") or "")
+    pending_full = (
+        not st.get("injected_once")
+        or bool(st.get("needs_reinject"))
+        or content_changed
+    )
     last_full = STORE.last_full_for(session_id)
     recs = STORE.log_records(session_id, 20)
     last_any = recs[-1] if recs else {}
@@ -61,6 +68,9 @@ def _view(session_id: str | None) -> dict:
             "last_any_at": last_any.get("at"),
             "last_any_kind": last_any.get("kind"),
             "last_logged_pins": last_any.get("pins") or [],
+            "pending_full": bool(pending_full),
+            "content_changed": bool(content_changed),
+            "fingerprint": fp,
         },
         "last_seen": last_seen,
         "recent": recs[-8:],
@@ -95,6 +105,13 @@ async def reinject(session_id: str | None = None):
 @router.get("/preview")
 async def preview(session_id: str | None = None):
     st = STORE.session_state(session_id)
+    fp = STORE.fingerprint(session_id)
+    content_changed = fp != str(st.get("last_fingerprint") or "")
+    pending_full = (
+        not st.get("injected_once")
+        or bool(st.get("needs_reinject"))
+        or content_changed
+    )
     mode = "full" if (st.get("needs_reinject") or not st.get("injected_once")) else "reminder"
     text = STORE.render_full(session_id) if mode == "full" else STORE.reminder_text(session_id)
     return {"session_id": session_id, "mode": mode, "context": text}

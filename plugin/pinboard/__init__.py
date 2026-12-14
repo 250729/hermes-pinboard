@@ -37,20 +37,26 @@ def register(ctx):
                 return None
             ids = [p["id"] for p in pins]
             st = STORE.session_state(session_id)
+            fp = STORE.fingerprint(session_id)
+            content_changed = fp != str(st.get("last_fingerprint") or "")
             need_full = (
                 bool(is_first_turn)
                 or bool(st.get("needs_reinject"))
                 or not st.get("injected_once")
+                or content_changed
             )
             if need_full:
                 text = STORE.render_full(session_id)
                 if not text:
                     return None
-                reason = (
-                    "first_turn"
-                    if is_first_turn
-                    else ("reinject" if st.get("needs_reinject") else "first_seen")
-                )
+                if is_first_turn:
+                    reason = "first_turn"
+                elif st.get("needs_reinject"):
+                    reason = "reinject"
+                elif content_changed:
+                    reason = "content_changed"
+                else:
+                    reason = "first_seen"
                 STORE.update_session(
                     session_id,
                     needs_reinject=False,
@@ -60,6 +66,7 @@ def register(ctx):
                     last_pin_ids=ids,
                     last_mode="full",
                     last_reason=reason,
+                    last_fingerprint=fp,
                 )
                 STORE.log_event("full:" + reason, session_id, len(text), ids)
                 print(f"{_LOG} full inject {len(text)} chars ({reason}) into {session_id}")
