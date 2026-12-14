@@ -76,6 +76,7 @@ export default {
       const [drafts, setDrafts] = useState([])
       const [err, setErr] = useState(null)
       const [dirty, setDirty] = useState(false)
+      const [savedAt, setSavedAt] = useState(0)
       const dirtyRef = useRef(false)
       const typingRef = useRef(false)
       const savedAtRef = useRef(0)
@@ -116,10 +117,18 @@ export default {
       // 已保存的 pins + 本地草稿
       const allPins = [...(state.pins || []), ...drafts]
 
+      // 保存前的兜底：本会话作用域但没登记会话的条目，绑到当前会话，否则它永远不会生效
+      const heal = pinsIn =>
+        (pinsIn || []).map(p =>
+          p.scope === 'session' && !(p.sessions || []).length && sid
+            ? { ...p, sessions: [sid] }
+            : p
+        )
+
       const persist = useCallback(
         async pinsToSave => {
           try {
-            const body = { version: 3, pins: pinsToSave, settings: state.settings, session_id: sid }
+            const body = { version: 3, pins: heal(pinsToSave), settings: state.settings, session_id: sid }
             const next = parse(await ctx.rest('/pins' + q, { method: 'POST', body }))
             if (next && Array.isArray(next.pins)) {
               setState(next)
@@ -128,6 +137,7 @@ export default {
             }
             setErr(null)
             savedAtRef.current = Date.now()
+            setSavedAt(savedAtRef.current)
             dirtyRef.current = false
             setDirty(false)
           } catch (e) {
@@ -201,10 +211,23 @@ export default {
         // eslint-disable-next-line react-hooks/exhaustive-deps
       }, [drafts.map(d => (d.text || '').trim()).join('|')])
 
-      const toggleScope = pin =>
-        pin.scope === 'all'
-          ? patchPin(pin.id, { scope: 'session', sessions: sid ? [sid] : [] })
-          : patchPin(pin.id, { scope: 'all', sessions: [] })
+      const saveNow = async () => {
+        if (timer.current) clearTimeout(timer.current)
+        const ready = drafts.filter(d => (d.text || '').trim())
+        const keep = drafts.filter(d => !(d.text || '').trim())
+        const merged = [...(state.pins || []), ...ready]
+        setDrafts(keep)
+        setState(prev => ({ ...prev, pins: merged }))
+        dirtyRef.current = true
+        setDirty(true)
+        await persist(merged)
+      }
+
+      const toggleScope = pin => {
+        if (pin.scope === 'all') return patchPin(pin.id, { scope: 'session', sessions: sid ? [sid] : [] })
+        if (!belongs(pin, sid)) return patchPin(pin.id, { sessions: sid ? [sid] : [] })
+        return patchPin(pin.id, { scope: 'all', sessions: [] })
+      }
 
       const reinject = async () => {
         try {
@@ -223,11 +246,18 @@ export default {
 
       let statusText
       let statusTone
+      const withText = allPins.filter(p => (p.text || '').trim())
       if (active.length === 0) {
-        statusText = allPins.length
-          ? '有 ' + allPins.length + ' 条还没写内容，写了才算生效'
-          : '本会话没有生效的钉住内容'
-        statusTone = allPins.length ? 'warn' : 'off'
+        if (allPins.length === 0) {
+          statusText = '本会话没有生效的钉住内容'
+          statusTone = 'off'
+        } else if (withText.length === 0) {
+          statusText = '有 ' + allPins.length + ' 条还没写内容，写了才算生效'
+          statusTone = 'warn'
+        } else {
+          statusText = '有 ' + withText.length + ' 条，但都没绑到本会话（点「本会话」按钮绑定）'
+          statusTone = 'warn'
+        }
       } else if (s.needs_reinject) {
         statusText = '压缩过 · 下一轮会重贴全文'
         statusTone = 'warn'
@@ -251,8 +281,24 @@ export default {
           }),
           jsx(Badge, { text: statusText, tone: statusTone }),
           jsx('div', { className: 'text-[0.625rem]', style: dim, children: active.length + '/' + allPins.length + ' 条 · 全文 ' + (state.injected_chars || 0) + '/' + budget + ' 字' }),
+          jsx('div', {
+            className: 'text-[0.625rem]',
+            style: dim,
+            title: '当前会话 id（与 hook.log 的 session= 对账用）',
+            children: '会话 …' + (sid ? String(sid).slice(-8) : '未知')
+          }),
           jsx('div', { className: 'flex-1' }),
-          dirty ? jsx('span', { className: 'text-[0.625rem]', style: dim, children: '保存中…' }) : null,
+          jsx('button', {
+            type: 'button',
+            className: 'text-[0.6875rem] px-2 py-0.5 rounded whitespace-nowrap',
+            style: {
+              color: dirty ? 'var(--ui-accent)' : 'var(--ui-text-quaternary)',
+              border: '1px solid ' + (dirty ? 'var(--ui-accent)' : 'var(--ui-stroke-secondary)')
+            },
+            onClick: saveNow,
+            title: '写了内容不点也行（自动保存），但点它立刻落盘',
+            children: dirty ? '保存' : (savedAt ? '已保存 ' + hhmmss(savedAt) : '保存')
+          }),
           jsx('button', {
             type: 'button',
             className: 'text-[0.6875rem] px-2 py-0.5 rounded hover:bg-(--chrome-action-hover)',
@@ -279,7 +325,7 @@ export default {
         let badge
         if (!hasText) badge = jsx(Badge, { text: '未填写', tone: 'warn' })
         else if (!pin.enabled) badge = jsx(Badge, { text: '已关闭', tone: 'off' })
-        else if (!belongs(pin, sid)) badge = jsx(Badge, { text: '别的会话', tone: 'off' })
+        else if (!belongs(pin, sid)) badge = jsx(Badge, { text: pin.scope === 'all' ? '别的会话' : '未绑本会话', tone: 'warn' })
         else if (seen) badge = jsx(Badge, { text: '已注入 ' + hhmmss(seen.at), tone: 'on' })
         else badge = jsx(Badge, { text: '待注入', tone: 'warn' })
 
@@ -323,7 +369,12 @@ export default {
                         style: { color: 'var(--ui-text-tertiary)', border: '1px solid var(--ui-stroke-secondary)' },
                         onClick: () => toggleScope(pin),
                         title: pin.scope === 'all' ? '所有会话都注入。点一下改成只在本会话' : '只在本会话注入。点一下改成所有会话',
-                        children: pin.scope === 'all' ? '全部会话' : '本会话'
+                        children:
+                          pin.scope === 'all'
+                            ? '全部会话'
+                            : belongs(pin, sid)
+                              ? '本会话'
+                              : '绑到本会话'
                       }),
                       jsx('button', {
                         type: 'button',
