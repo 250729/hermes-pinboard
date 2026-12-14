@@ -1,96 +1,74 @@
-# pinboard
+# 置顶板（pinboard）
 
-**Pin what matters, keep the agent on track — and pay for it once, not every turn.**
+**把一句话钉在聊天顶上，之后每一轮它都在。** 专治两件事：AI 聊着聊着跑偏、你贴的那段被长对话顶没了。
 
-A desktop pane + a per-turn injection hook for [Hermes Agent](https://hermes-agent.nousresearch.com/docs).
-Pin a sentence at the top of a chat, and every later turn is answered with it in scope.
-Unlike memory files, it is **not** frozen at session start and **not** capped at 2200 chars —
-it is re-read from disk before every turn.
+适用 [Hermes Agent](https://hermes-agent.nousresearch.com/docs) 桌面端。
 
-![pane](docs/pinboard-pane.png)
+![操作演示](docs/demo.gif)
 
-## The problem it solves
+## 你大概遇到过这两件事
 
-Two things go wrong in long chats:
+**一、跑偏。** 你说了「就用方案 B」，聊到第十轮，它又开始给你讲方案 A。
+它记的「记忆」是一堆越攒越多的旧事实，没有哪一条被标成"这次以这个为准"。
 
-1. **Drift.** You agree on an approach, ten turns later the agent is back to the old one.
-   Memory is a frozen snapshot written at session start, holds ~2200 chars of mixed facts,
-   and has no notion of "this one wins".
-2. **Eviction.** You paste a paragraph that matters; context compression summarises it away.
+**二、顶没了。** 你贴了一整段要求，聊久了对话变长，系统会把中间那段压缩成摘要，你贴的东西就没了。
 
-`pinboard` gives you an explicit, per-chat anchor plus a pane that shows, from real logs,
-**whether it actually reached the model**.
+置顶板就是给这两件事各打一个钉子：**你说过的关键那句，永远摆在它面前**，而且你能在面板上看见它到底进去了没有。
 
-## How it saves tokens
+## 三步装上
 
-| When | What gets sent | Cost |
+```
+1. 下载这个仓库
+2. 双击 install.bat（Windows）或跑 ./install.sh（Mac/Linux）
+3. 几秒后聊天框上方出现「置顶板」
+```
+
+没有任何配置文件要改。装不上的话，在应用里按 `Ctrl+K` 搜 `Reload desktop plugins` 点一下。
+
+## 怎么用
+
+- 点 **＋ 钉一条**，写下要守住的那句，比如「只做百事 330ml 罐这一件事」「现在是方案 B，别再提方案 A」，点 **保存**。
+- 默认**只在当前这个聊天生效**。想让它所有聊天都带上，点条目右边的「本会话」按钮切成「全部会话」。
+- 面板上的小标签会告诉你真相：`已注入 15:32:07` 表示它真的进了上下文；`待注入` 表示你发下一句就带；`未绑本会话` 表示这个聊天用不上它。
+
+不会自动保存，只有你点「保存」才写进去。删除、勾选、切换作用域是点了立即生效。
+
+## 为什么这样省 token
+
+AI 每轮都要重读一遍上下文，但**开头完全一样的那段可以走缓存，价格约十分之一**。
+
+| 什么时候 | 发什么 | 花多少 |
 |---|---|---|
-| First turn of a session | the full pinned block | full price, once — then it is part of the cached prefix |
-| Every later turn | one 20-token reminder | negligible |
-| After context compression | the full block again (auto re-injection) | full price, once |
+| 这个聊天第一句 | 钉住的全文 | 一次全价，之后进缓存 |
+| 之后每句 | 一句 20 字的提醒 | 几乎不要钱 |
+| 对话被压缩后 | 自动重贴一次全文 | 一次全价 |
 
-Hermes' `protect_first_n` (default 3) **decays to 0 after the first compression**, so nothing at the
-top of the transcript is permanently safe — the re-injection is what keeps it alive.
+800 字的内容聊 10 轮：每轮都发 ≈ 10 次全价；这么发 ≈ 1 次全价 + 9 次一折。
 
-## Install
+## 它支持哪些工具
 
-Requires a working Hermes Agent desktop app.
+| 工具 | 每轮自动带上 | 顶部面板 |
+|---|---|---|
+| Hermes Agent | ✅ 已支持 | ✅ 已支持 |
+| Claude Code | 🚧 计划中 | 只能显示在终端 |
+| Gemini CLI | 🚧 计划中 | 只能显示在终端 |
+| Codex / Cursor 等无钩子的 | ❌ 只能用规则文件写死 | ❌ |
 
-```bash
-git clone https://github.com/<you>/pinboard.git
-cd pinboard
-./install.sh            # macOS / Linux   (PINBOARD_HOME=... to target another agent)
-```
-```bat
-install.bat             :: Windows (double-click, or set PINBOARD_HOME first)
-```
+说明白：**只有带"每轮钩子"的工具才能做到按聊天钉 + 省 token**。没有钩子的工具，内容只能一次性写进它的规则文件，等于永远生效，也就没有缓存优惠可言。
 
-The desktop half is copied to **both** `<agent-home>/desktop-plugins/` and the app-level
-`desktop-plugins/` — the renderer only loads from the latter. The pane appears within seconds;
-if not, press `Ctrl+K` → **Reload desktop plugins**.
-
-Uninstall: `./uninstall.sh` / `uninstall.bat` (your pins stay in `plugin-data/pinboard/`).
-
-## Use
-
-- Click **＋ 钉一条**, write the constraint, click **保存**. Nothing saves automatically.
-- Default scope is **this chat**; click the scope button to make a pin apply to every chat.
-- Badges tell the truth: `已注入 14:52:05` / `待注入` / `未绑本会话` / `未填写`,
-  derived from `hook.log`, not from the model's claims.
-- Changed a pin mid-chat? The content fingerprint changes and the next turn re-sends the full block.
-
-## How it works
+## 数据在哪 / 怎么删
 
 ```
-pins.json  <── store.py ──┬── __init__.py            pre_llm_call  → injects
-                          │                            post_compaction → marks for re-inject
-                          └── dashboard/plugin_api.py  the pane's REST backend
+Windows: %LOCALAPPDATA%\hermes\profiles\<名字>\plugin-data\pinboard\pins.json
+Mac/Linux: ~/.hermes/profiles/<名字>/plugin-data/pinboard/pins.json
 ```
 
-- Content lives in `<agent home>/plugin-data/pinboard/pins.json` (survives plugin updates).
-- `hook.log` is a JSONL record of every injection — the pane's "已注入" badge reads it.
-- Empty pins are drafts: kept locally, never written, never injected.
-- If you delete every pin, the next turn sends an explicit "previous pinned content is void" notice,
-  so the model stops quoting what it saw earlier in the transcript.
+一个普通的 JSON 文件，随手能改。卸载跑 `uninstall.bat` / `./uninstall.sh`，钉的内容不会删；不要了就直接删这个文件夹。
 
-### Scope matching
+## 想了解原理
 
-`scope: "session"` pins bind to both the runtime session id and the durable stored id, and match
-by equality or containment — so `local-<hash>` and `agent:work:local:dm:local-<hash>` are the same chat.
+`specs/design.md`：为什么不放在系统提示里、压缩为什么保不住它、状态怎么做到不撒谎。
 
-## Limits, stated plainly
+English: [README.en.md](README.en.md)
 
-- Pins are injected into the **user message**, not the system prompt: system-prompt placement would be
-  global and immune to compression, but it can't be per-chat.
-- A deleted pin disappears from *future* turns; the already-exchanged transcript still contains it.
-  Start a new session (or `/compress`) to truly drop it.
-- Budget is 800 chars by default (`settings.max_chars`); everything beyond is truncated.
-
-## 中文速览
-
-把一段话钉在对话顶部，之后每一轮都带上它，专治长对话跑偏和被压缩顶掉。
-第一次进会话贴全文（一次全价，之后走缓存），之后每轮只带一句 20 token 的提醒，
-压缩后自动重贴。面板上的「已注入 时:分:秒」来自 `hook.log` 的真实流水，不是猜的。
-只手动保存；删除/勾选/切换作用域立刻生效。默认只在本聊天生效。
-
-MIT licensed.
+MIT License.

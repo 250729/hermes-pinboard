@@ -292,7 +292,7 @@ export default {
             children: '置顶板'
           }),
           jsx(Badge, { text: statusText, tone: statusTone }),
-          jsx('div', { className: 'text-[0.625rem]', style: dim, children: active.length + '/' + allPins.length + ' 条 · 全文 ' + (state.injected_chars || 0) + '/' + budget + ' 字' }),
+          jsx('div', { className: 'text-[0.625rem]', style: dim, children: '已钉住 ' + active.length + ' 条' }),
           jsx('div', {
             className: 'text-[0.625rem]',
             style: dim,

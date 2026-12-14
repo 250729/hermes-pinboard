@@ -254,18 +254,34 @@ def _load_sessions() -> dict:
     return data if isinstance(data, dict) else {}
 
 
+def _resolve_key(data: dict, session_id: str | None) -> str:
+    """会话 id 有多个变体（local-xxx / agent:work:local:dm:local-xxx / 持久 id），
+    精确匹配查不到时退化为包含匹配，避免"明明注入了却显示没注入"。"""
+    sid = str(session_id or "")
+    if not sid:
+        return ""
+    if sid in data:
+        return sid
+    for key in data:
+        k = str(key or "")
+        if k and (k in sid or sid in k):
+            return k
+    return sid
+
+
 def session_state(session_id: str | None) -> dict:
     if not session_id:
         return {}
-    return dict(_load_sessions().get(str(session_id)) or {})
+    data = _load_sessions()
+    return dict(data.get(_resolve_key(data, session_id)) or {})
 
 
 def update_session(session_id: str | None, **fields) -> dict:
     if not session_id:
         return {}
-    sid = str(session_id)
     with _LOCK:
         data = _load_sessions()
+        sid = _resolve_key(data, session_id) or str(session_id)
         cur = dict(data.get(sid) or {})
         cur.update(fields)
         data[sid] = cur
@@ -326,8 +342,11 @@ def log_records(session_id: str | None = None, limit: int = 50) -> list:
                 rec = json.loads(line)
             except Exception:
                 continue
-            if session_id and str(rec.get("session") or "") != str(session_id):
-                continue
+            if session_id:
+                a = str(rec.get("session") or "")
+                b = str(session_id)
+                if not (a == b or (a and (a in b or b in a))):
+                    continue
             out.append(rec)
         return out[-limit:]
     except Exception:
