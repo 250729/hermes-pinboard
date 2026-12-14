@@ -83,6 +83,7 @@ export default {
       const dirtyRef = useRef(false)
       const typingRef = useRef(false)
       const savedAtRef = useRef(0)
+      const loadedSidRef = useRef('')
       const timer = useRef(null)
 
       const q = sid ? '?session_id=' + encodeURIComponent(sid) : ''
@@ -93,9 +94,11 @@ export default {
           if (!next || !Array.isArray(next.pins)) return
           setErr(null)
           setState(prev => {
-            // 正在输入 / 有未保存改动 / 刚保存完 3 秒内：只更新状态类字段，绝不动 pins
+            const sidKey = String(sid || '')
+            const sidChanged = loadedSidRef.current !== sidKey
+            // 换了会话就直接以服务端为准；否则正在输入 / 有未保存改动 / 刚保存完 3 秒内不碰列表
             const justSaved = Date.now() - savedAtRef.current < 3000
-            if (dirtyRef.current || typingRef.current || justSaved) {
+            if (!sidChanged && (dirtyRef.current || typingRef.current || justSaved)) {
               return {
                 ...prev,
                 session: next.session,
@@ -104,6 +107,7 @@ export default {
                 injected_chars: next.injected_chars
               }
             }
+            loadedSidRef.current = sidKey
             return next
           })
         } catch (e) {
@@ -112,6 +116,10 @@ export default {
       }, [q])
 
       useEffect(() => {
+        typingRef.current = false
+        dirtyRef.current = false
+        setDirty(false)
+        setDrafts([])
         load()
         const t = setInterval(load, 15000)
         return () => clearInterval(t)
@@ -376,7 +384,7 @@ export default {
                   }),
                   jsx('textarea', {
                     value: pin.text,
-                    placeholder: '写你要守住的内容：现在以什么为准、不要转到哪里去（写完自动保存）',
+                    placeholder: '写你要守住的内容：现在以什么为准、不要转到哪里去（写完点保存）',
                     onChange: e => patchPin(pin.id, { text: e.target.value }),
                     onFocus: () => {
                       typingRef.current = true
@@ -419,7 +427,7 @@ export default {
         children: [
           jsx('div', { style: { color: 'var(--ui-text-secondary)' }, children: '板子是空的。' }),
           jsx('div', { children: '点右上「＋ 钉一条」，把此刻要守住的那句写进去。' }),
-          jsx('div', { children: '写完自动保存；你发下一句话时它会贴进上下文，之后每轮带一句极短提醒。' })
+          jsx('div', { children: '写完点「保存」；之后你发下一句话时它会贴进上下文，再往后每轮带一句极短提醒。' })
         ]
       })
 
