@@ -1,0 +1,82 @@
+# Pinboard 设计说明
+
+## 问题
+
+用户在和 agent 的长对话里会遇到两件事：
+
+1. **跑偏**：某个结论/方案说得好，但后面几轮模型又绕回旧思路。
+2. **顶不见**：贴进去的那段内容，随着对话变长被压缩摘要掉，屏幕上找不回来。
+
+Hermes 现成机制为什么不顶用：
+
+- **记忆（MEMORY.md）**：会话开始时冻结进系统提示的快照，中途写入要到下个会话才出现；总量 2200 字符，是「越攒越多的流水账」，没有优先级，也没有哪条被标成「这次以这个为准」。
+- **压缩（/compress）**：只保护开头 3 条与末尾 20 条，中间被摘要，贴进去的长文本必然消失。
+- **`/goal`**：跨轮常驻目标，但它是给「自动接着干活」的 Ralph 循环用的，每轮把目标喂回去是为了让判官决定要不要继续，不是给人看的固定区域。
+
+结论：需要的不是「更多记忆」，而是一个**显式的、每轮重读的锚点**，加一块**一直看得见的区域**。
+
+## 方案
+
+一个统一插件包（agent 侧）+ 一个桌面板（显示侧），共同读写同一个 JSON。
+
+```
+pins.json  ←── store.py ──┬── __init__.py  (pre_llm_call → 注入)
+                          └── dashboard/plugin_api.py  (面板 GET/POST)
+```
+
+### 为什么每轮读文件，而不是写进系统提示
+
+系统提示在会话内是冻结的（保 prompt cache）。每次改它都等于打断缓存，而且改历史上下文会破坏缓存前缀 —— 这是硬不变量。
+`pre_llm_call` 是官方给「每轮动态上下文」的口子：它在每轮调用前触发，把返回值 append 到**当轮用户消息**，不动历史，不破缓存。
+
+### 为什么用 `plugin_data_dir`
+
+系统提示没告诉你插件数据该放哪；`plugins.plugin_storage.plugin_data_dir("pinboard")` 给的是
+`<hermes home>/plugin-data/pinboard/` —— 官方规定的落盘位置：`hermes plugins update/remove` 不会删它，且跟随当前 agent。
+hook（Python）和 dashboard 后端（FastAPI，跑在同一个 gateway 进程里）都能拿到同一路径，所以只有一份真相。
+
+### hook 与后端的导入方式
+
+`__init__.py` 和 `plugin_api.py` 都用 `importlib.util.spec_from_file_location` 直接按路径加载 `store.py`，
+不依赖插件包被导入成什么模块名（`plugins.pinboard` / `pinboard` 两种都可能）。这是唯一稳定的写法。
+
+## 数据格式
+
+```json
+{
+  "version": 1,
+  "pins": [
+    { "id": "p1", "title": "当前方案", "text": "…", "enabled": true,
+      "created": "ISO8601", "updated": "ISO8601" }
+  ],
+  "settings": { "max_chars": 800 }
+}
+```
+
+- 空 `text` 的条目在归一化时被丢弃（避免空行占位）。
+- 文件损坏：先备份成 `pins.bad-<ts>.json`，再返回空板 —— 绝不让会话因为注入失败而挂掉。
+- 写入原子化：临时文件 + `os.replace`。
+
+## 注入文本的形状
+
+```
+[置顶板 · 用户钉住的内容，本轮以此为准；跑偏要立刻拉回]
+## 标题
+正文
+[/置顶板]
+```
+
+预算按字符切：超出 `max_chars` 的条目被截断并标注「…（已截断）」，完全没余量的标注「字数预算已满」。
+没有启用项时返回空串，`pre_llm_call` 返回 `None`，等价于不存在。
+
+## 验证记录（2026-12-14）
+
+- `store.py` 单测：空板 → 空串；两条 pin 一条禁用 → 只渲染启用的；200 字预算 → 截断生效。
+- 端到端：写好 pins.json 后跑一次性会话 `hermes -z "你收到的置顶板里那条 pin 的标题是什么"`，
+  模型答出「当前方向（示例，可改可删）」—— 它没有读文件，只能是 hook 注入的。
+
+## 后续
+
+- 按会话钉（现在注入是 profile 级的，会影响同一 agent 的所有会话）：在 pin 上加 `sessions: []`，hook 用 `session_id` 过滤。
+- `/pin` slash command（`ctx.register_command`），省得开面板。
+- 面板里加「这条什么时候用过」，看得出哪些 pin 其实没用。

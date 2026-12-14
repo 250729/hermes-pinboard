@@ -1,0 +1,6 @@
+name: pinboard
+version: "0.1.0"
+description: 置顶板 — 钉住一段内容，常驻对话顶部，并在每一轮注入，防止长会话跑偏
+author: local
+provides_hooks:
+  - pre_llm_call
