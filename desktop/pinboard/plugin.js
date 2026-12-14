@@ -72,6 +72,8 @@ export default {
 
     function Pane() {
       const sid = useValue(host.state.focusedSessionId)
+      const sidStored = useValue(host.state.focusedStoredSessionId)
+      const bindIds = [sid, sidStored].filter(Boolean)
       const [state, setState] = useState(EMPTY)
       const [drafts, setDrafts] = useState([])
       const [err, setErr] = useState(null)
@@ -120,8 +122,8 @@ export default {
       // 保存前的兜底：本会话作用域但没登记会话的条目，绑到当前会话，否则它永远不会生效
       const heal = pinsIn =>
         (pinsIn || []).map(p =>
-          p.scope === 'session' && !(p.sessions || []).length && sid
-            ? { ...p, sessions: [sid] }
+          p.scope === 'session' && !(p.sessions || []).length && bindIds.length
+            ? { ...p, sessions: bindIds }
             : p
         )
 
@@ -179,7 +181,7 @@ export default {
             enabled: true,
             persist: true,
             scope: 'session',
-            sessions: sid ? [sid] : [],
+            sessions: bindIds,
             created: new Date().toISOString(),
             updated: new Date().toISOString()
           }
@@ -224,8 +226,8 @@ export default {
       }
 
       const toggleScope = pin => {
-        if (pin.scope === 'all') return patchPin(pin.id, { scope: 'session', sessions: sid ? [sid] : [] })
-        if (!belongs(pin, sid)) return patchPin(pin.id, { sessions: sid ? [sid] : [] })
+        if (pin.scope === 'all') return patchPin(pin.id, { scope: 'session', sessions: bindIds })
+        if (!belongs(pin, sid)) return patchPin(pin.id, { sessions: bindIds })
         return patchPin(pin.id, { scope: 'all', sessions: [] })
       }
 
