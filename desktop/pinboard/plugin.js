@@ -73,12 +73,13 @@ export default {
     function Pane() {
       const sid = useValue(host.state.focusedSessionId)
       const sidStored = useValue(host.state.focusedStoredSessionId)
-      const bindIds = [sid, sidStored].filter(Boolean)
+      const bindIds = Array.from(new Set([sid, sidStored].filter(Boolean)))
       const [state, setState] = useState(EMPTY)
       const [drafts, setDrafts] = useState([])
       const [err, setErr] = useState(null)
       const [dirty, setDirty] = useState(false)
       const [savedAt, setSavedAt] = useState(0)
+      const [showOthers, setShowOthers] = useState(false)
       const dirtyRef = useRef(false)
       const typingRef = useRef(false)
       const savedAtRef = useRef(0)
@@ -151,24 +152,21 @@ export default {
         [q, sid, state.settings]
       )
 
-      const scheduleSave = useCallback(
-        nextPins => {
-          dirtyRef.current = true
-          setDirty(true)
-          if (timer.current) clearTimeout(timer.current)
-          timer.current = setTimeout(() => persist(nextPins), 700)
-        },
-        [persist]
-      )
+      // 只在点「保存」时才落盘；平时改动只标记为未保存
+      const markDirty = () => {
+        dirtyRef.current = true
+        setDirty(true)
+      }
 
       const patchPin = (id, fields) => {
         if (drafts.some(d => d.id === id)) {
           setDrafts(prev => prev.map(d => (d.id === id ? { ...d, ...fields } : d)))
+          markDirty()
           return
         }
         const nextPins = (state.pins || []).map(p => (p.id === id ? { ...p, ...fields } : p))
         setState(prev => ({ ...prev, pins: nextPins }))
-        scheduleSave(nextPins)
+        markDirty()
       }
 
       const addPin = () => {
@@ -195,23 +193,9 @@ export default {
         }
         const nextPins = (state.pins || []).filter(p => p.id !== id)
         setState(prev => ({ ...prev, pins: nextPins }))
-        scheduleSave(nextPins)
+        markDirty()
       }
 
-      // 草稿写了内容才落盘
-      const commitDrafts = () => {
-        const ready = drafts.filter(d => (d.text || '').trim())
-        if (!ready.length) return
-        const nextPins = [...(state.pins || []), ...ready]
-        setDrafts(prev => prev.filter(d => !(d.text || '').trim()))
-        setState(prev => ({ ...prev, pins: nextPins }))
-        scheduleSave(nextPins)
-      }
-
-      useEffect(() => {
-        commitDrafts()
-        // eslint-disable-next-line react-hooks/exhaustive-deps
-      }, [drafts.map(d => (d.text || '').trim()).join('|')])
 
       const saveNow = async () => {
         if (timer.current) clearTimeout(timer.current)
@@ -243,6 +227,8 @@ export default {
 
       const s = state.session || {}
       const active = allPins.filter(p => p.enabled && (p.text || '').trim() && belongs(p, sid))
+      const mineRows = allPins.filter(p => belongs(p, sid) || p.scope === 'all')
+      const otherRows = allPins.filter(p => !(belongs(p, sid) || p.scope === 'all'))
       const budget = (state.settings && state.settings.max_chars) || 800
       const savedCount = (state.pins || []).length
 
@@ -298,8 +284,8 @@ export default {
               border: '1px solid ' + (dirty ? 'var(--ui-accent)' : 'var(--ui-stroke-secondary)')
             },
             onClick: saveNow,
-            title: '写了内容不点也行（自动保存），但点它立刻落盘',
-            children: dirty ? '保存' : (savedAt ? '已保存 ' + hhmmss(savedAt) : '保存')
+            title: '改动只存在面板里，点这里才写进板子',
+            children: dirty ? '保存 ●' : (savedAt ? '已保存 ' + hhmmss(savedAt) : '保存')
           }),
           jsx('button', {
             type: 'button',
@@ -319,7 +305,7 @@ export default {
         ]
       })
 
-      const rows = allPins.map(pin => {
+      const renderRow = pin => {
         const isDraft = drafts.some(d => d.id === pin.id)
         const hasText = !!(pin.text || '').trim()
         const isActive = pin.enabled && hasText && belongs(pin, sid)
@@ -409,7 +395,23 @@ export default {
           },
           pin.id
         )
-      })
+      }
+
+      const rows = mineRows.map(pin => renderRow(pin))
+
+      const otherBar = otherRows.length
+        ? jsxs('button', {
+            type: 'button',
+            className: 'w-full text-left px-3 py-1.5 text-[0.625rem] hover:bg-(--chrome-action-hover)',
+            style: dim,
+            onClick: () => setShowOthers(v => !v),
+            children: [
+              showOthers ? '▾ 隐藏 ' : '▸ 另有 ',
+              showOthers ? '' : otherRows.length + ' 条属于别的会话',
+              showOthers ? otherRows.length + ' 条属于别的会话' : ''
+            ]
+          })
+        : null
 
       const empty = jsxs('div', {
         className: 'px-3 py-3 text-[0.75rem] flex flex-col gap-1',
@@ -430,7 +432,19 @@ export default {
           jsx('div', {
             className: 'flex-1 overflow-auto',
             style: { scrollbarWidth: 'thin' },
-            children: allPins.length === 0 ? empty : rows
+            children:
+              allPins.length === 0
+                ? empty
+                : jsxs('div', {
+                    children: [
+                      mineRows.length === 0
+                        ? jsx('div', { className: 'px-3 py-2 text-[0.6875rem]', style: dim, children: '本会话没有钉住的内容。' })
+                        : null,
+                      jsx('div', { children: rows }),
+                      otherBar,
+                      showOthers ? jsx('div', { style: { opacity: 0.65 }, children: otherRows.map(pin => renderRow(pin)) }) : null
+                    ]
+                  })
           })
         ]
       })
