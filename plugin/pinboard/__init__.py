@@ -32,19 +32,35 @@ STORE = _load_store()
 def register(ctx):
     def on_pre_llm_call(session_id=None, is_first_turn=False, **kwargs):
         try:
-            pins = STORE.pins_for(session_id)
-            if not pins:
-                return None
-            ids = [p["id"] for p in pins]
             st = STORE.session_state(session_id)
+            pins = STORE.pins_for(session_id)
             fp = STORE.fingerprint(session_id)
             content_changed = fp != str(st.get("last_fingerprint") or "")
+            had_before = bool(str(st.get("last_fingerprint") or ""))
+
+            if not pins:
+                # 之前钉过、现在被删光了：明确告诉模型作废，否则它会继续引用历史里那段
+                if had_before:
+                    STORE.update_session(
+                        session_id,
+                        last_fingerprint="",
+                        last_mode="retired",
+                        last_reason="deleted_all",
+                        injected_once=True,
+                    )
+                    STORE.log_event("full:retired", session_id, len(STORE.RETIRED_NOTICE), [])
+                    print(f"{_LOG} retired notice into {session_id}")
+                    return {"context": STORE.RETIRED_NOTICE}
+                return None
+
+            ids = [p["id"] for p in pins]
             need_full = (
                 bool(is_first_turn)
                 or bool(st.get("needs_reinject"))
                 or not st.get("injected_once")
                 or content_changed
             )
+
             if need_full:
                 text = STORE.render_full(session_id)
                 if not text:

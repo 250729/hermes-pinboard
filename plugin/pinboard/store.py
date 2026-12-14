@@ -202,6 +202,9 @@ def fingerprint(session_id: str | None) -> str:
     return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:16]
 
 
+RETIRED_NOTICE = "[置顶板] 此前的钉住内容已被用户全部删除，作废，不要再按它回答。"
+
+
 def render_full(session_id: str | None = None) -> str:
     """全文块：会话开头或压缩后重贴时用。"""
     state = load()
@@ -211,7 +214,7 @@ def render_full(session_id: str | None = None) -> str:
     if not active:
         return ""
     budget = int(state["settings"].get("max_chars") or DEFAULT_MAX_CHARS)
-    head = "[置顶板 · 用户钉住的内容，本轮以此为准；跑偏要立刻拉回]\n"
+    head = "[置顶板 · 用户钉住的内容，本轮以此为准；此前对话里出现过的置顶板内容一律作废；跑偏要立刻拉回]\n"
     tail = "\n[/置顶板]"
     used = len(head) + len(tail)
     blocks = []

@@ -166,6 +166,16 @@ export default {
         setDirty(true)
       }
 
+      // 结构性动作（删除/勾选/切作用域）立刻落盘，不等「保存」
+      const persistNow = pinsIn => {
+        const ready = drafts.filter(d => (d.text || '').trim())
+        const merged = [...(pinsIn || []), ...ready]
+        setState(prev => ({ ...prev, pins: merged }))
+        dirtyRef.current = true
+        setDirty(true)
+        persist(merged)
+      }
+
       const patchPin = (id, fields) => {
         if (drafts.some(d => d.id === id)) {
           setDrafts(prev => prev.map(d => (d.id === id ? { ...d, ...fields } : d)))
@@ -173,8 +183,13 @@ export default {
           return
         }
         const nextPins = (state.pins || []).map(p => (p.id === id ? { ...p, ...fields } : p))
-        setState(prev => ({ ...prev, pins: nextPins }))
-        markDirty()
+        const structural = Object.keys(fields).some(k => k === 'enabled' || k === 'scope' || k === 'sessions')
+        if (structural) {
+          persistNow(nextPins)
+        } else {
+          setState(prev => ({ ...prev, pins: nextPins }))
+          markDirty()
+        }
       }
 
       const addPin = () => {
@@ -200,8 +215,7 @@ export default {
           return
         }
         const nextPins = (state.pins || []).filter(p => p.id !== id)
-        setState(prev => ({ ...prev, pins: nextPins }))
-        markDirty()
+        persistNow(nextPins)
       }
 
 
