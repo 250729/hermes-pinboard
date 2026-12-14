@@ -57,7 +57,7 @@ Honest version: only tools with a per-turn hook can do per-chat scoping *and* th
 
 ## Data & uninstall
 
-`<agent home>/plugin-data/pinboard/pins.json` — a plain JSON file.
+`%APPDATA%\Hermes\plugin-files\data\pinboard\pins.json` (Windows) — a plain JSON file.
 `./uninstall.sh` / `uninstall.bat` removes the plugin; your pins stay.
 
 Design notes: `specs/design.md`. MIT License.

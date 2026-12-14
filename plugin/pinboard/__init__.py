@@ -34,15 +34,17 @@ def register(ctx):
         try:
             st = STORE.session_state(session_id)
             pins = STORE.pins_for(session_id)
-            fp = STORE.fingerprint(session_id)
-            content_changed = fp != str(st.get("last_fingerprint") or "")
-            had_before = bool(str(st.get("last_fingerprint") or ""))
+            fp = STORE.signature(session_id)
+            content_changed = fp != str(st.get("last_sig") or "")
+            had_before = bool(str(st.get("last_sig") or ""))
+            manual = STORE.read_flag(session_id) > 0
 
             if not pins:
                 # 之前钉过、现在被删光了：明确告诉模型作废，否则它会继续引用历史里那段
                 if had_before:
                     STORE.update_session(
                         session_id,
+                        last_sig="",
                         last_fingerprint="",
                         last_mode="retired",
                         last_reason="deleted_all",
@@ -59,13 +61,16 @@ def register(ctx):
                 or bool(st.get("needs_reinject"))
                 or not st.get("injected_once")
                 or content_changed
+                or manual
             )
 
             if need_full:
                 text = STORE.render_full(session_id)
                 if not text:
                     return None
-                if is_first_turn:
+                if manual:
+                    reason = "manual"
+                elif is_first_turn:
                     reason = "first_turn"
                 elif st.get("needs_reinject"):
                     reason = "reinject"
@@ -83,7 +88,10 @@ def register(ctx):
                     last_mode="full",
                     last_reason=reason,
                     last_fingerprint=fp,
+                    last_sig=fp,
                 )
+                if manual:
+                    STORE.clear_flag(session_id)
                 STORE.log_event("full:" + reason, session_id, len(text), ids)
                 print(f"{_LOG} full inject {len(text)} chars ({reason}) into {session_id}")
                 return {"context": text}

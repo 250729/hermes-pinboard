@@ -59,8 +59,8 @@ AI 每轮都要重读一遍上下文，但**开头完全一样的那段可以走
 ## 数据在哪 / 怎么删
 
 ```
-Windows: %LOCALAPPDATA%\hermes\profiles\<名字>\plugin-data\pinboard\pins.json
-Mac/Linux: ~/.hermes/profiles/<名字>/plugin-data/pinboard/pins.json
+Windows: %APPDATA%\Hermes\plugin-files\data\pinboard\pins.json
+Mac/Linux: ~/Library/Application Support/Hermes/plugin-files/data/pinboard/pins.json
 ```
 
 一个普通的 JSON 文件，随手能改。卸载跑 `uninstall.bat` / `./uninstall.sh`，钉的内容不会删；不要了就直接删这个文件夹。

@@ -19,6 +19,38 @@ const EMPTY = {
   recent: []
 }
 
+
+// —— 数据层：直接读写面板自己的数据目录，不经过 dashboard 后端接口 ——
+async function readText(ctx, name) {
+  try {
+    const r = await ctx.files.readText('data', name)
+    if (typeof r === 'string') return r
+    if (r && r.ok && typeof r.text === 'string') return r.text
+    return ''
+  } catch {
+    return ''
+  }
+}
+
+async function writeText(ctx, name, text) {
+  try {
+    return await ctx.files.writeText('data', name, text)
+  } catch (e) {
+    return { ok: false, error: String(e) }
+  }
+}
+
+// 与 Python 端 signature() 完全一致：FNV-1a over UTF-8
+function fnvUtf8(str) {
+  const bytes = new TextEncoder().encode(str)
+  let h = 0x811c9dc5
+  for (let i = 0; i < bytes.length; i++) {
+    h ^= bytes[i]
+    h = Math.imul(h, 0x01000193) >>> 0
+  }
+  return ('00000000' + h.toString(16)).slice(-8)
+}
+
 function parse(r) {
   if (!r) return null
   if (typeof r === 'string') {
@@ -90,25 +122,64 @@ export default {
 
       const load = useCallback(async () => {
         try {
-          const next = parse(await ctx.rest('/pins' + q))
-          if (!next || !Array.isArray(next.pins)) return
+          const pinsRaw = await readText(ctx, 'pins.json')
+          const sessRaw = await readText(ctx, 'sessions.json')
+          const logRaw = await readText(ctx, 'hook.log')
+
+          const pinsState = pinsRaw ? JSON.parse(pinsRaw) : { version: 3, pins: [], settings: {} }
+          const sessions = sessRaw ? JSON.parse(sessRaw) : {}
+          const recs = []
+          for (const line of (logRaw || '').split('\n')) {
+            if (!line.trim()) continue
+            try {
+              recs.push(JSON.parse(line))
+            } catch {
+              /* 跳过坏行 */
+            }
+          }
+
+          const sidStr = String(sid || '')
+          const sessKey =
+            sidStr &&
+            Object.keys(sessions).find(
+              k => k && (k === sidStr || k.includes(sidStr) || sidStr.includes(k))
+            )
+          const sess = sessKey ? sessions[sessKey] || {} : {}
+
+          const sameSession = rec => {
+            const s = String(rec.session || '')
+            return s && sidStr && (s === sidStr || s.includes(sidStr) || sidStr.includes(s))
+          }
+          const last_seen = {}
+          for (const rec of recs.slice(-200)) {
+            if (!sameSession(rec)) continue
+            for (const pid of rec.pins || []) last_seen[pid] = rec
+          }
+
+          const activePins = (pinsState.pins || []).filter(
+            x => x.enabled && (x.text || '').trim() && belongs(x, sid)
+          )
+          const sig = activePins.length
+            ? fnvUtf8(activePins.map(x => x.id + ':' + x.title + ':' + x.text).join('|'))
+            : ''
+          const contentChanged = sig !== String(sess.last_sig || '')
+          const pending = !sess.injected_once || !!sess.needs_reinject || contentChanged
+
           setErr(null)
           setState(prev => {
             const sidKey = String(sid || '')
             const sidChanged = loadedSidRef.current !== sidKey
-            // 换了会话就直接以服务端为准；否则正在输入 / 有未保存改动 / 刚保存完 3 秒内不碰列表
             const justSaved = Date.now() - savedAtRef.current < 3000
+            const meta = {
+              session: { ...sess, pending_full: pending, content_changed: contentChanged },
+              last_seen,
+              active_ids: activePins.map(x => x.id)
+            }
             if (!sidChanged && (dirtyRef.current || typingRef.current || justSaved)) {
-              return {
-                ...prev,
-                session: next.session,
-                last_seen: next.last_seen,
-                active_ids: next.active_ids,
-                injected_chars: next.injected_chars
-              }
+              return { ...prev, ...meta }
             }
             loadedSidRef.current = sidKey
-            return next
+            return { ...pinsState, ...meta }
           })
         } catch (e) {
           setErr(String(e && e.message ? e.message : e))
@@ -139,25 +210,26 @@ export default {
       const persist = useCallback(
         async pinsToSave => {
           try {
-            const body = { version: 3, pins: heal(pinsToSave), settings: state.settings, session_id: sid }
-            const next = parse(await ctx.rest('/pins' + q, { method: 'POST', body }))
-            if (next && Array.isArray(next.pins)) {
-              setState(next)
-              // 服务端已收下的草稿从 drafts 移除；没写内容的留在本地继续当草稿
-              setDrafts(prev => prev.filter(d => !(d.text || '').trim() && !next.pins.some(p => p.id === d.id)))
+            const body = {
+              version: 3,
+              pins: heal(pinsToSave),
+              settings: state.settings || { max_chars: 800, default_scope: 'session' }
             }
-            setErr(null)
+            const r = await writeText(ctx, 'pins.json', JSON.stringify(body, null, 2))
+            if (r && r.ok === false) throw new Error(r.error || 'write failed')
             savedAtRef.current = Date.now()
             setSavedAt(savedAtRef.current)
             dirtyRef.current = false
             setDirty(false)
+            setErr(null)
+            await load()
           } catch (e) {
             setErr(String(e && e.message ? e.message : e))
             dirtyRef.current = false
             setDirty(false)
           }
         },
-        [q, sid, state.settings]
+        [load, state.settings]
       )
 
       // 只在点「保存」时才落盘；平时改动只标记为未保存
@@ -239,9 +311,13 @@ export default {
 
       const reinject = async () => {
         try {
-          const next = parse(await ctx.rest('/reinject' + q, { method: 'POST' }))
-          if (next && Array.isArray(next.pins)) setState(next)
+          const raw = await readText(ctx, 'flags.json')
+          const flags = raw ? JSON.parse(raw) : {}
+          flags[String(sid || '')] = Date.now()
+          const r = await writeText(ctx, 'flags.json', JSON.stringify(flags, null, 2))
+          if (r && r.ok === false) throw new Error(r.error || 'write failed')
           host.notify({ kind: 'info', message: '下一轮会重贴全文' })
+          await load()
         } catch (e) {
           setErr(String(e && e.message ? e.message : e))
         }
@@ -474,6 +550,7 @@ export default {
         ]
       })
     }
+
 
     ctx.register({
       id: 'pane',

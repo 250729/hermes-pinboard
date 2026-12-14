@@ -16,6 +16,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import shutil
 import tempfile
 import threading
 from datetime import datetime, timezone
@@ -39,10 +40,7 @@ _EMPTY = {
 }
 
 
-def data_dir() -> Path:
-    override = os.environ.get("PINBOARD_DATA_DIR")
-    if override:
-        return Path(override)
+def _legacy_dir() -> Path:
     try:
         from plugins.plugin_storage import plugin_data_dir  # type: ignore
 
@@ -52,6 +50,35 @@ def data_dir() -> Path:
     home = os.environ.get("HERMES_HOME")
     base = Path(home) if home else (Path.home() / ".hermes")
     return base / "plugin-data" / "pinboard"
+
+
+def _migrate(new: Path, legacy: Path) -> None:
+    """把旧位置的数据搬过来一次，别丢用户钉的东西。"""
+    try:
+        new.mkdir(parents=True, exist_ok=True)
+        for name in ("pins.json", "sessions.json", "hook.log"):
+            src, dst = legacy / name, new / name
+            if src.exists() and not dst.exists():
+                shutil.copy2(src, dst)
+    except Exception:
+        pass
+
+
+def data_dir() -> Path:
+    r"""真身放在桌面端面板可读写的位置，避免依赖 dashboard 后端接口。
+
+    Windows: %APPDATA%\Hermes\plugin-files\data\pinboard\
+    macOS:   ~/Library/Application Support/Hermes/plugin-files/data/pinboard/
+    """
+    override = os.environ.get("PINBOARD_DATA_DIR")
+    if override:
+        return Path(override)
+    appdata = os.environ.get("APPDATA") or os.environ.get("XDG_CONFIG_HOME")
+    if appdata:
+        new = Path(appdata) / "Hermes" / "plugin-files" / "data" / "pinboard"
+        _migrate(new, _legacy_dir())
+        return new
+    return _legacy_dir()
 
 
 def pins_file() -> Path:
@@ -203,6 +230,42 @@ def fingerprint(session_id: str | None) -> str:
 
 
 RETIRED_NOTICE = "[置顶板] 此前的钉住内容已被用户全部删除，作废，不要再按它回答。"
+
+
+def signature(session_id: str | None) -> str:
+    """和面板 JS 用同一套算法算的轻量指纹（FNV-1a over UTF-8）。"""
+    pins = [
+        p
+        for p in load()["pins"]
+        if p.get("enabled") and usable(p) and applies_to_session(p, session_id)
+    ]
+    if not pins:
+        return ""
+    raw = "|".join(f'{p["id"]}:{p["title"]}:{p["text"]}' for p in pins)
+    h = 0x811C9DC5
+    for b in raw.encode("utf-8"):
+        h ^= b
+        h = (h * 0x01000193) & 0xFFFFFFFF
+    return format(h, "08x")
+
+
+def read_flag(session_id: str | None) -> float:
+    """面板点「立即重贴」时写的标记，钩子读到就强制重贴一次。"""
+    data = _read_json(data_dir() / "flags.json", {})
+    if not isinstance(data, dict):
+        return 0.0
+    try:
+        return float(data.get(str(session_id or "")) or 0)
+    except Exception:
+        return 0.0
+
+
+def clear_flag(session_id: str | None) -> None:
+    path = data_dir() / "flags.json"
+    data = _read_json(path, {})
+    if isinstance(data, dict) and str(session_id or "") in data:
+        data.pop(str(session_id or ""), None)
+        _write_json(path, data)
 
 
 def render_full(session_id: str | None = None) -> str:
